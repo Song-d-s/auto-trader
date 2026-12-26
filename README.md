@@ -1,51 +1,94 @@
-# AutoTrader — Native macOS Perp & Polymarket Widget
+# AutoTrader — Polymarket & Hyperliquid Trading Bot for macOS (SwiftUI Menu Bar App)
 
-A macOS-exclusive, borderless floating trading widget written in SwiftUI backed by a Python execution, risk, and quant engine. Trades **Polymarket** sports markets (paper or live CLOB) and **Hyperliquid** perpetuals (testnet mandates, paper sleeves, mainnet read-only), and runs real-time simulated perp sleeves across **dYdX Chain**, **Aster**, and **Lighter** — with per-pair strategy mandates, locked take-profits, and "Taste & Scale" pyramiding.
+[![Platform: macOS 14+](https://img.shields.io/badge/platform-macOS%2014%2B-blue.svg)](https://github.com/eggy-e4e/auto-trader)
+[![SwiftUI](https://img.shields.io/badge/UI-SwiftUI%20%2B%20AppKit-orange.svg)](https://github.com/eggy-e4e/auto-trader)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](https://github.com/eggy-e4e/auto-trader)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-> **macOS only.** The widget uses native SwiftUI/AppKit (`NSWindow` display-cycle safe resizing, `swiftc` build, launchd process management). **Paper/mock execution is the default.** Multi-DEX sleeves (`dYdX`, `Aster`, `Lighter`) are strictly paper-only in this release: real market data in, simulated fills locally, zero real orders.
+**AutoTrader** is an open-source trading bot and native macOS menu bar widget for **Polymarket** (prediction markets / CLOB) and **Hyperliquid** (perpetual futures), with real-time simulated perp sleeves for **dYdX Chain**, **Aster**, and **Lighter**. A Python risk, execution, and quant engine runs underneath a glassmorphic **SwiftUI + AppKit** menu bar popover (with a toggleable floating desktop window mode).
+
+It is built for traders and developers who want a small, inspectable **Polymarket trading bot** (post-only maker bids, external bookmaker sharp-fair odds, maker take-profit exits) and a **Hyperliquid testnet perpetuals bot** (per-pair strategy mandates, exchange-native stop-loss and locked maker take-profit, Taste & Scale pyramiding, multi-sleeve shadow research) that live in the macOS menu bar — not a browser tab.
+
+> **macOS only · Paper/mock by default · MIT licensed.**
+> Multi-DEX sleeves (`dYdX`, `Aster`, `Lighter`) are strictly **paper-only** in this release: live public market data in, simulated fills locally, zero real orders. Polymarket defaults to `paper` and Hyperliquid order routing is hard-guarded to **testnet** (`assert_testnet_url`).
+
+## What it trades — at a glance
+
+| Venue | Default mode | Real-money orders | Execution & custody | UI theme |
+| --- | --- | --- | --- | --- |
+| **Polymarket** (sports & prediction markets) | Paper | **Yes — opt-in live CLOB** with `--confirm LIVE` and a revocable CLOB-scoped session key (Deposit Wallet Option A custody) | Python CLOB client; post-only GTD maker bids, maker exit sells, post-timeout open-order reconciliation | Coral red |
+| **Hyperliquid Testnet** (perpetuals) | Testnet mock orders | **$0 real money** — mock USDC orders on Hyperliquid's testnet exchange; mainnet API used read-only for public market data | Python `hyperliquid-python-sdk` client with hard testnet URL guard; isolated margin, SL/TP, maker TP | Mint green |
+| **dYdX Chain** (v4) | Paper | **No** — `assert_paper_only` raises `PermissionError` on any non-paper mode | Read-only `VenueAdapter` public mids/candles + local paper fills with explicit taker/maker fees & slippage | Indigo |
+| **Aster** | Paper | **No** — paper-only | Same shared paper perp engine (`venue_paper.py`) on live public prices | Champagne on espresso |
+| **Lighter** | Paper | **No** — paper-only | Same shared paper perp engine (`venue_paper.py`) on live public prices | Ice silver on slate |
 
 ## Screenshots
 
-| Hyperliquid Testnet · Full (380×700) | Hyperliquid Testnet · Compact (380×430) |
-| --- | --- |
-| ![HL Full](docs/screenshots/hl-full.png) | ![HL Compact](docs/screenshots/hl-compact.png) |
+Captured directly from the live macOS menu bar popover (`406×476` compact, `406×746` full outer popover bounds).
 
-| Polymarket · Full | Polymarket · Compact |
+| Prediction (Polymarket) · Compact | Prediction (Polymarket) · Full |
 | --- | --- |
-| ![PM Full](docs/screenshots/pm-full.png) | ![PM Compact](docs/screenshots/pm-compact.png) |
+| ![Polymarket Prediction trading bot macOS menu bar widget in Compact mode](docs/screenshots/pm-compact.jpg) | ![Polymarket live equity, budgets and open bids in Full mode](docs/screenshots/pm-full.jpg) |
 
-| dYdX Chain Paper · Full (real-time public mids) | Lighter Paper · Compact |
+| Hyperliquid Testnet · Compact position rows | Hyperliquid Testnet · Full dashboard |
 | --- | --- |
-| ![dYdX Paper Full](docs/screenshots/dydx-paper-full.png) | ![Lighter Paper Compact](docs/screenshots/lighter-paper-compact.png) |
+| ![Hyperliquid testnet perpetuals compact position rows with direction, leverage and SL TP](docs/screenshots/hl-compact.jpg) | ![Hyperliquid testnet mandates, exposure mode and locked TP perp cards](docs/screenshots/hl-full.jpg) |
+
+| Per-platform PerpDEX themes | Per-platform PerpDEX themes |
+| --- | --- |
+| ![dYdX paper perpetuals full view with indigo platform theme](docs/screenshots/dydx-paper-full.jpg) | ![Aster paper perpetuals compact view with champagne brand theme](docs/screenshots/aster-paper-compact.jpg) |
+| ![Lighter paper perpetuals compact view with ice-silver brand theme](docs/screenshots/lighter-paper-compact.jpg) | ![Compact in-app Perp venue dropdown with hover highlight](docs/screenshots/venue-menu.jpg) |
 
 ## Features
 
-- **One-step macOS setup** — double-click `Setup.command` (or run `./Setup.command` from a terminal). It checks Xcode CLT and Python ≥3.11, creates `.venv`, installs dependencies, seeds `config.json` and `data/` (`0700`), runs the offline unit tests, compiles the SwiftUI widget, and launches it.
-- **In-widget Keychain Settings (gear icon ⚙️)** — open the header gear for a native Settings window with grouped, masked `SecureField` inputs (public addresses use plain `TextField`). Secrets are written straight to **macOS Keychain** (`com.autotrader.keys`) with no unrestricted `-A` flag (ACL limited to `/usr/bin/security` via `-T`, invoked by both the widget and Python so neither triggers ACL prompts; overwrites delete and re-create to strip legacy ACLs) and secrets are piped over **stdin** (never passed in process command-line arguments), never displayed, and verified after writing. The UI only shows source badges and public/fingerprint info. Precedence: explicit process env → Keychain → `.env`. **Master EOA private keys are never accepted.**
-- **Multi-DEX perp sub-switcher** — inside the green perp view, switch between `HL Testnet | dYdX | Aster | Lighter`. Each DEX sleeve has its own mock $1,000 equity account, open positions with coin icons, SL/TP and entry-based brackets, uPnL, margin, realized PnL, recent closed trades, and strategy strip. Both `Full` and `Compact` densities are supported.
-- **Adapter SDK** — clean `VenueAdapter` interface (`src/autotrader/venues/base.py`) and guide in [`docs/ADDING_A_DEX.md`](docs/ADDING_A_DEX.md) for adding GMX, Aevo, Drift, or any DEX with public candles and mids.
-- **Native floating widget** — always-on-top pin, drag anywhere, borderless rounded card, live refresh from local status snapshots, coin icons with hover tooltips, USDC icons. 233 Hyperliquid ticker logos are bundled in `assets/icons/coins/`; any new HL listing not yet bundled is fetched automatically from Hyperliquid (`app.hyperliquid.xyz/coins/<TICKER>.svg`), converted to PNG via macOS QuickLook, cached in `data/coin_icons/`, and falls back to a text monogram if unavailable.
-- **Two layout densities** — `Full` (380×700: budgets, exposure, tabs, detail cards) and `Compact` (380×430: balance, free USDC, uPnL, margin, dense open/closed trade rows). Persisted across launches and sized safely outside AppKit's layout pass.
-- **Kill switch on the LIVE / PAPER badge** — click once to arm a red `■ STOP?` (auto-disarms after 4 seconds); click again within 4s to confirm. On HL testnet it flattens positions and stops the loop; on Polymarket it cancels open bids and pauses the live bot; on a DEX paper tab (`PAPER` badge) it flattens only that DEX's paper positions and pauses that sleeve without touching any real bot. Click when stopped to restart.
-- **Per-pair Hyperliquid testnet mandates** — independent signal, timeframe, leverage, isolated margin, and stop distance per coin (`donchian`, `ema_cross`, `rsi_mr`, `bollinger_mr`, `macd_cross`, `vol_breakout`, `ema_state`).
-- **Locked maker TP + exchange SL** — native reduce-only `Stop Market` SL and `Take Profit Limit` TP (`triggerPx == limitPx`) on Hyperliquid testnet, re-protected if a leg goes missing. Bracket percentages measured from **entry price**, never mark.
-- **Taste & Scale pyramiding** — open a fractional starter ("taste"), add tranches at configured `+R` multiples as price moves your way, and ratchet the stop upward/lowerward without ever loosening (locks a floor on the original entry after add 1 and blended breakeven+ after add 2). Used by the AVAX 15m Donchian mandate.
+- **Native macOS menu bar app (default) or floating desktop window** — lives as a menu bar status item (`NSStatusItem` + `NSPopover`, `LSUIElement` agent app with no Dock icon clutter). Click to open the themed popover; right-click for *Open Polymarket*, *Open Hyperliquid*, *Settings…*, and *Quit Widget (bots keep running)*. One header click (`macwindow` icon) toggles to a borderless, pinnable floating desktop window and back. Closing the popover never stops running trading loops.
+- **Prediction / PerpDEX switcher + custom in-app venue menu** — compact text mode switcher with status dots, and a narrow custom SwiftUI in-app venue dropdown (not a native AppKit `NSMenu`) with logo icons, checkmark selection, and hover highlight/cursor feedback. Switching venue changes the **whole Perp view theme** to that platform's brand palette (gradients, glow, cards, pills, buttons) — HL mint, dYdX indigo, Aster champagne, Lighter ice-silver.
+- **Two layout densities with icon toggle** — `list.bullet` **Compact** (`380×450` root content) for balance/free USDC/uPnL/open trades at a glance, and `square.grid.2x2` **Full** (`380×720` root content) for budgets, risk guards, tabs, and detail cards. Heights stay constant across tabs, venues, and position counts — toggling never makes the popover jump. Position rows separate order info, 2-line direction/leverage, SL/TP brackets, and uPnL/ROE.
+- **Hover-stable kill switch on the LIVE / PAPER pill** — leading indicator slot is fixed-size so dot → power icon on hover never shifts layout. Click once to arm a red `STOP?` (auto-disarms after 4s); click again to confirm. Flattens only its own scope: HL testnet positions, Polymarket open bids, or just the active DEX's paper positions.
+- **Polymarket `external_sharp_fair` strategy** — fades crowd/brand bias using external bookmaker 1X2 odds from keyless `football-data.co.uk` CSVs (cached 6h, hard-blocked if older than 24h). De-vigs each leg to the *more conservative* of bookmaker-average and Bet365 no-vig fair. Posts maker GTD bids only when `sharp_fair - limit_price >= external_min_edge` (2¢) inside a price band, pulls stale bids with hysteresis (`external_cancel_min_edge`, 1¢) to avoid churn, sizes ~$1 dog tickets within Polymarket minimum-share constraints, and exits via maker take-profit sells on convergence or overpricing before kickoff.
+- **Polymarket Option A session-key custody** — CLOB-scoped **session key** for a Deposit Wallet (no withdrawal permissions, revocable on-chain anytime). Master EOA private keys are never stored in `.env`/config, never accepted by the widget, and only entered via hidden terminal `getpass` prompts for one-time owner actions.
+- **macOS Keychain Settings (gear icon)** — grouped masked `SecureField` inputs write secrets straight to **macOS Keychain** (`com.autotrader.keys`) via stdin (never CLI arguments), with ACLs scoped via `-T` rather than unrestricted `-A`, and verify after write. Precedence: process env → Keychain → `.env`. Master EOA keys are never accepted.
+- **Post-timeout CLOB order reconciliation** — live loop ticks run under a wall-clock budget (`live_tick_timeout_sec`, default 180s). If a tick times out after an order may have been accepted by the exchange, the loop reconnects its HTTP client and fresh DB connection, fetches exchange open orders, and runs `reconcile_open_orders` so untracked buys/sells are re-adopted into maintenance/cancel logic and falsely marked `CANCELED` rows restored — fail-closed if reconnect/reconcile fails.
+- **Per-pair Hyperliquid testnet mandates** — independent signal (`donchian`, `ema_cross`, `rsi_mr`, `bollinger_mr`, `macd_cross`, `vol_breakout`, `ema_state`), timeframe, leverage, isolated margin, and stop distance per coin.
+- **Locked maker TP + exchange SL** — native reduce-only `Stop Market` SL and `Take Profit Limit` TP (`triggerPx == limitPx`) on Hyperliquid testnet, re-protected if a leg goes missing; bracket percentages measured from entry price, never mark.
+- **Taste & Scale pyramiding** — fractional starter ("taste"), tranche adds at configured `+R` multiples, and stop ratcheting that never loosens (locks floor on original entry after add 1 and blended breakeven+ after add 2).
 - **Multi-sleeve shadow lab** — mirrors live mandates and runs parallel strategy styles (trend, scalp, momentum, funding-carry) at zero order risk.
-- **Polymarket Option A custody** — CLOB-scoped **session key** for a Deposit Wallet (no withdrawals, revocable anytime). Master EOA key is never stored in `.env` or config and is only entered via hidden terminal prompt for one-time owner actions.
+- **Multi-DEX paper engine + Adapter SDK** — independent mock $1,000 equity accounts per paper DEX with fee/slippage modeling, SL/TP and exit-flip logic, cooldowns, and margin caps. Clean `VenueAdapter` interface (`src/autotrader/venues/base.py`) and guide in [`docs/ADDING_A_DEX.md`](docs/ADDING_A_DEX.md) for adding GMX, Aevo, Drift, or any venue with public candles and mids.
+- **One-step macOS setup** — double-click `Setup.command` to verify Xcode CLT and Python ≥3.11, create `.venv`, install dependencies, seed gitignored config/`data/` (`0700`), run offline tests, build the SwiftUI widget with `swiftc`, and launch it. 233 Hyperliquid coin logos are bundled under `assets/icons/coins/`, with automatic QuickLook conversion fallback for new listings.
+
+## FAQ (common questions)
+
+**Is this an open-source Polymarket trading bot that runs on a Mac?**
+Yes. AutoTrader is MIT-licensed, written in Python (execution/risk engine) and SwiftUI (native macOS menu bar widget), and supports both paper trading and opt-in live Polymarket CLOB trading via `pm-live-loop --confirm LIVE`.
+
+**Does it support real-money Hyperliquid mainnet trading?**
+No. Real-order Hyperliquid code in this repository targets **testnet only** (mock USDC on Hyperliquid's test exchange). Mainnet endpoints are used read-only for public market data. The testnet client refuses mainnet URLs via `assert_testnet_url`.
+
+**Can AutoTrader place real orders on dYdX, Aster, or Lighter?**
+No. Those three venues run through a shared paper engine that enforces `execution_mode == "paper"` via `assert_paper_only` on every tick, snapshot, and widget action. Adapters are read-only HTTPS clients with no signing keys. Any keys saved in Settings for those venues are stored in Keychain for future integrations and are unused by the paper engine.
+
+**Does the app store my master wallet private key?**
+No. For Polymarket live trading it uses a CLOB-scoped session key (Deposit Wallet custody), which cannot withdraw funds and can be revoked. Master keys are only entered interactively via hidden terminal prompts for explicit owner actions (such as authorizing a session key), and API/agent secrets entered in the widget go directly into macOS Keychain.
+
+**Can I use it as a floating desktop widget instead of a menu bar app?**
+Yes. Menu bar is the default surface (`widget_surface_mode_v1 = "menubar"`). Click the window icon in the widget header to switch to an always-on-top capable, draggable borderless floating desktop window; click `menubar.rectangle` to switch back. Your choice persists across launches.
+
+**How do I add support for another DEX or perp venue?**
+Implement `VenueAdapter` (`src/autotrader/venues/base.py`) with public `mids()` and `candles()`, register it in `venues`, add a brand icon under `assets/brand/` and an entry to the widget venue list, and configure `perp_venues.<id>` with `"execution_mode": "paper"`. See [`docs/ADDING_A_DEX.md`](docs/ADDING_A_DEX.md).
 
 ## Safety & custody model
 
-- Defaults are `paper` (Polymarket) and `testnet` (Hyperliquid). The Hyperliquid testnet client refuses mainnet URLs (`assert_testnet_url`).
-- **Multi-DEX paper engine enforces `execution_mode == "paper"`** on every tick, snapshot, and widget action via `assert_paper_only` — setting `"live"` or `"testnet-live"` raises `PermissionError`. Venue adapters are read-only HTTPS clients and never hold keys or sign orders. API keys entered in Settings for dYdX/Aster/Lighter are stored in Keychain for future integrations only and are **not used** by the paper engine.
-- Polymarket live loop requires `--confirm LIVE` and a session key. Owner key transfers are restricted to owner-derived wallets (plus optional `PM_SAFE_WALLET`).
+- Defaults are `paper` (Polymarket) and `testnet` (Hyperliquid). The Hyperliquid testnet client refuses mainnet URLs (`assert_testnet_url`), and its agent key is stored locally with `0600` permissions.
+- **Multi-DEX paper engine enforces `execution_mode == "paper"`** via `assert_paper_only` — setting `"live"` or `"testnet-live"` raises `PermissionError`.
+- Polymarket live loop requires explicit `--confirm LIVE` and a session key. Owner key transfers are restricted to owner-derived wallets (plus optional `PM_SAFE_WALLET`).
+- Widget kill switch and `data/STOP` file let you halt real loops without killing unrelated processes; closing or quitting the widget leaves daemons running cleanly unless you explicitly stop them.
 - `.env`, local `config.json`, and the entire `data/` directory (keys, databases, caches, logs, research reports) are excluded from git by `.gitignore`.
-- Key storage options: macOS Keychain via the widget Settings gear (recommended on macOS), `data/hl_testnet_agent.json` with `0600` for the HL testnet agent, or `.env` with `chmod 600`.
 
 ## Requirements
 
-- macOS 14 (Sonoma) or newer, with Xcode Command Line Tools (`xcode-select --install`).
+- macOS **14 (Sonoma)** or newer, with Xcode Command Line Tools (`xcode-select --install`).
 - Python **3.11+** (developed and tested on Python 3.12 arm64).
-- An internet connection for public market data; testnet account funding for Hyperliquid testnet orders (free mock USDC drip).
+- Internet access for public market data; free testnet USDC drip for Hyperliquid testnet orders.
 
 ## Quick start
 
@@ -53,7 +96,7 @@ A macOS-exclusive, borderless floating trading widget written in SwiftUI backed 
 
 1. Clone or download this repository on a Mac.
 2. In Finder, right-click `Setup.command` → **Open** (macOS Gatekeeper prompt for first run). If Terminal blocks it, run `chmod +x Setup.command` once in Terminal and open it again.
-3. Click the gear icon in the widget header to store session/agent keys in macOS Keychain.
+3. Look for the icon in the top-right macOS **menu bar** (right-click it if you want quick links or Settings), or click the header window icon to float it on your desktop. Use the gear icon to store session/agent keys in macOS Keychain.
 
 ### Option B — Terminal
 
@@ -70,7 +113,7 @@ python3 -m venv .venv
 [ -f config.json ] || cp config.example.json config.json
 mkdir -p data
 
-# 3. Run unit tests (103 tests, offline)
+# 3. Run unit tests (105 tests, offline)
 PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -q
 
 # 4. Build and open the native widget
@@ -78,11 +121,11 @@ PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -q
 open native-widget/AutoTraderWidget.app
 ```
 
-If you move the `.app` somewhere else outside the repo, set `AUTOTRADER_HOME=/path/to/auto-trader` in the environment (or `defaults write com.autotrader.widget autotrader_project_root -string /path/to/auto-trader`) so the widget can find `.venv/bin/python` and `src/autotrader`.
+If you move the `.app` outside the repo, set `AUTOTRADER_HOME=/path/to/auto-trader` in the environment (or `defaults write com.autotrader.widget autotrader_project_root -string /path/to/auto-trader`) so the widget can locate `.venv/bin/python` and `src/autotrader`. Brand PNGs load from `assets/brand/` relative to the project root.
 
 ### Running the loops
 
-The widget itself is a control and status surface — it calls the Python CLI (`python -m autotrader ...`) for actions and snapshots, while trading loops run in their own processes:
+The widget is a control and status surface — it calls the Python CLI (`python -m autotrader ...`) for actions and snapshots, while trading loops run in their own processes (e.g. via launchd on macOS):
 
 ```bash
 # Hyperliquid TESTNET loop (mock money; per-coin mandates + Taste & Scale + shadow sleeves)
@@ -130,25 +173,30 @@ If `data/hl_testnet_agent.json` does not exist, `live_hl_testnet` falls back to 
 
 Useful environment variables: `AUTOTRADER_HOME` (project root for the widget), `AUTOTRADER_CONFIG`, `AUTOTRADER_DATA_DIR`, `HL_MASTER_ADDRESS` (default public address for `wallet-balance` and testnet agent check), `PM_SAFE_WALLET` / `PM_OWNER_ADDRESS` (optional owner-admin defaults).
 
+Widget `UserDefaults` keys (domain `com.autotrader.widget`): `widget_mode_v1` (`polymarket` / `hyperliquid`), `widget_compact_v1` (`true` / `false`), `widget_surface_mode_v1` (`menubar` / `window`).
+
 ## Project layout
 
 ```
 src/autotrader/            Core engine: live_pm, live_hl_testnet, hl_portfolio, risk, polymarket client,
-                           backtest_hl, hl_shadow_lab, hl_status (widget snapshot builder), storage (SQLite),
-                           keychain (macOS security CLI wrapper), venue_paper (multi-DEX paper engine)
+                           pm_external (sharp-fair odds), backtest_hl, hl_shadow_lab, hl_status (snapshot builder),
+                           storage (SQLite), keychain (macOS security CLI wrapper), venue_paper (multi-DEX paper engine)
 src/autotrader/venues/     Read-only VenueAdapter SDK + dYdX v4, Aster (fapi v3), Lighter, Hyperliquid adapters
 native-widget/             SwiftUI widget source (AutoTraderWidget.swift)
-scripts/                   build_widget.sh and quant/backtest research scripts
-tests/                     Offline unit tests (103 tests: signals, external sharp-fair odds, brackets, risk guards, Keychain, adapters, paper engine)
+assets/brand/              Brand logo PNGs used by the widget header, venue menu, and menu bar status icon
 docs/                      Adapter SDK guide (ADDING_A_DEX.md) and widget screenshots
+scripts/                   build_widget.sh and quant/backtest research scripts
+tests/                     Offline unit tests (105 tests: signals, external sharp-fair odds, brackets, risk guards,
+                           reconciliation, Keychain, adapters, paper engine)
 Setup.command              Double-clickable macOS installer + widget builder
+llms.txt                   Machine-readable project summary for LLM tools and AI crawlers
 config.example.json        Sanitized default configuration
 ```
 
 ## Honest limitations & risk disclaimer
 
 - **This software can lose money.** Sports prediction markets and leveraged perpetuals are high-risk. There is no guarantee of edge, profit, or fill quality.
-- Backtests, simulated paper fills, and testnet fills diverge from live mainnet execution (maker queue position, spread, slippage, latency, funding, liquidation cascades). Quant results reported during development have been sensitive to implementation bugs; treat all backtests and paper runs as hypotheses to falsify, not promises.
+- Backtests, simulated paper fills, and testnet fills diverge from live mainnet execution (maker queue position, spread, slippage, latency, funding, liquidation cascades). Quant research on this codebase found most 1m trend baselines had zero gross edge after walk-forward testing; treat all backtests and paper runs as hypotheses to falsify, not promises.
 - Hyperliquid **mainnet** real-money trading is not enabled by default; HL real-order code in this repo targets testnet only. dYdX, Aster, and Lighter support in this release is **paper-only**.
 - Polymarket availability depends on jurisdiction. You must comply with your local laws and Polymarket's terms of service and geographic eligibility rules (this tool does not include or endorse bypassing geo-restrictions).
 - Not financial advice. Independent project, not affiliated with Polymarket, Hyperliquid, dYdX, Aster, Lighter, or any sports league.

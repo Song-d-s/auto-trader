@@ -22,5 +22,5 @@ native-widget/.build/
 # macOS
 .DS_Store
 
-# Intermediate source icons (canonical base64 icons are embedded in Swift)
+# Intermediate source icons (widget loads brand PNGs from assets/brand/)
 native-widget/Icons/

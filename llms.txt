@@ -1,0 +1,27 @@
+# AutoTrader — Polymarket & Hyperliquid Trading Bot for macOS
+
+> AutoTrader is an MIT-licensed, open-source macOS trading bot and native SwiftUI menu bar widget for Polymarket prediction markets and Hyperliquid perpetual futures, with multi-DEX paper perp sleeves for dYdX Chain, Aster, and Lighter. A Python execution/risk engine drives a SwiftUI + AppKit popover (default menu bar surface, optional floating desktop window).
+
+Key facts:
+- Platforms: macOS 14+ only (arm64/Apple Silicon and Intel; developed on arm64). Python 3.11+ backend, SwiftUI/AppKit UI compiled with `swiftc`.
+- Polymarket: paper by default; opt-in live CLOB execution requires `pm-live-loop --confirm LIVE` and a CLOB-scoped Deposit Wallet session key (Option A custody — session key cannot withdraw; master EOA private key is never stored in `.env`/config or accepted by the widget).
+- Polymarket strategy `external_sharp_fair`: de-vigs keyless `football-data.co.uk` bookmaker 1X2 odds (conservative of average vs Bet365 fair), posts maker GTD bids on edge ≥ 2¢ (cancels below 1¢ hysteresis), exits via pre-kickoff maker take-profit on convergence or overpricing. Tick timeouts reconnect and reconcile exchange open orders (`reconcile_open_orders`) to avoid untracked server-accepted orders.
+- Hyperliquid: real orders target TESTNET only (`assert_testnet_url` blocks mainnet). Features per-pair strategy mandates, native reduce-only SL + locked maker TP, Taste & Scale pyramiding, and parallel shadow sleeves. Mainnet API is used read-only for market data.
+- Multi-DEX (dYdX v4, Aster, Lighter): strictly paper-only (`assert_paper_only` raises `PermissionError` on non-paper modes). Read-only `VenueAdapter` public prices with simulated local fills, fees, slippage, and per-venue independent mock equity.
+- Security: secrets stored in macOS Keychain (`com.autotrader.keys`) via stdin with `-T` ACL scoping. `.env`, `config.json`, and `data/` are gitignored.
+
+## Docs
+- [README](README.md): full setup, CLI commands, config reference, screenshots, and risk disclaimer
+- [Adding a DEX (Adapter SDK)](docs/ADDING_A_DEX.md): how to implement `VenueAdapter` for new venues
+- [Config template](config.example.json): sanitized default settings
+
+## Source map
+- [Widget UI](native-widget/AutoTraderWidget.swift): SwiftUI menu bar popover, themes, in-app venue dropdown, Keychain Settings window
+- [Polymarket live loop](src/autotrader/live_pm.py): live order placement, maintenance, `reconcile_open_orders`
+- [Polymarket sharp-fair odds](src/autotrader/pm_external.py): external bookmaker fetch and de-vig logic
+- [Hyperliquid testnet loop](src/autotrader/live_hl_testnet.py): testnet mandates, brackets, pyramiding
+- [Multi-DEX paper engine](src/autotrader/venue_paper.py): shared paper perp sleeve engine
+- [Venue adapter base](src/autotrader/venues/base.py): `VenueAdapter` interface
+
+## Risk note
+High-risk software; can lose money in live Polymarket mode. Paper/testnet results do not guarantee live profitability. Not affiliated with Polymarket, Hyperliquid, dYdX, Aster, or Lighter.
