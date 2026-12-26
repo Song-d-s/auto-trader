@@ -58,6 +58,7 @@ struct ThemeSpec {
     let btnOnBottom: Color
     let btnOffTop: Color
     let btnOffBottom: Color
+    let onAccent: Color
 
     var gradient: LinearGradient {
         LinearGradient(colors: [accentDeep, accentBright], startPoint: .topLeading, endPoint: .bottomTrailing)
@@ -73,7 +74,8 @@ struct ThemeSpec {
         btnOnTop: Color(red: 1.0, green: 0.40, blue: 0.35),
         btnOnBottom: Color(red: 0.84, green: 0.12, blue: 0.20),
         btnOffTop: Color(red: 0.60, green: 0.11, blue: 0.16),
-        btnOffBottom: Color(red: 0.37, green: 0.05, blue: 0.09)
+        btnOffBottom: Color(red: 0.37, green: 0.05, blue: 0.09),
+        onAccent: Color.white
     )
 
     static let hl = ThemeSpec(
@@ -86,8 +88,60 @@ struct ThemeSpec {
         btnOnTop: Color(red: 0.52, green: 0.99, blue: 0.75),
         btnOnBottom: Color(red: 0.14, green: 0.80, blue: 0.52),
         btnOffTop: Color(red: 0.72, green: 0.18, blue: 0.18),
-        btnOffBottom: Color(red: 0.42, green: 0.06, blue: 0.09)
+        btnOffBottom: Color(red: 0.42, green: 0.06, blue: 0.09),
+        onAccent: Color(red: 0.01, green: 0.14, blue: 0.08)
     )
+
+    static let dydx = ThemeSpec(
+        accent: Color(red: 0.54, green: 0.52, blue: 1.0),
+        accentBright: Color(red: 0.44, green: 0.42, blue: 1.0),
+        accentDeep: Color(red: 0.24, green: 0.21, blue: 0.80),
+        bgTop: Color(red: 0.085, green: 0.075, blue: 0.24),
+        bgBottom: Color(red: 0.018, green: 0.016, blue: 0.052),
+        glowBottom: Color(red: 0.28, green: 0.24, blue: 0.88).opacity(0.26),
+        btnOnTop: Color(red: 0.54, green: 0.52, blue: 1.0),
+        btnOnBottom: Color(red: 0.34, green: 0.30, blue: 0.88),
+        btnOffTop: Color(red: 0.60, green: 0.11, blue: 0.16),
+        btnOffBottom: Color(red: 0.37, green: 0.05, blue: 0.09),
+        onAccent: Color.white
+    )
+
+    static let aster = ThemeSpec(
+        accent: Color(red: 0.96, green: 0.88, blue: 0.64),
+        accentBright: Color(red: 0.95, green: 0.82, blue: 0.45),
+        accentDeep: Color(red: 0.64, green: 0.47, blue: 0.14),
+        bgTop: Color(red: 0.16, green: 0.12, blue: 0.052),
+        bgBottom: Color(red: 0.036, green: 0.028, blue: 0.016),
+        glowBottom: Color(red: 0.62, green: 0.45, blue: 0.14).opacity(0.24),
+        btnOnTop: Color(red: 0.97, green: 0.89, blue: 0.66),
+        btnOnBottom: Color(red: 0.85, green: 0.69, blue: 0.37),
+        btnOffTop: Color(red: 0.60, green: 0.11, blue: 0.16),
+        btnOffBottom: Color(red: 0.37, green: 0.05, blue: 0.09),
+        onAccent: Color(red: 0.16, green: 0.11, blue: 0.03)
+    )
+
+    static let lighter = ThemeSpec(
+        accent: Color(red: 0.80, green: 0.90, blue: 1.0),
+        accentBright: Color(red: 0.70, green: 0.85, blue: 1.0),
+        accentDeep: Color(red: 0.28, green: 0.46, blue: 0.68),
+        bgTop: Color(red: 0.075, green: 0.11, blue: 0.16),
+        bgBottom: Color(red: 0.016, green: 0.024, blue: 0.042),
+        glowBottom: Color(red: 0.28, green: 0.50, blue: 0.80).opacity(0.22),
+        btnOnTop: Color(red: 0.88, green: 0.95, blue: 1.0),
+        btnOnBottom: Color(red: 0.62, green: 0.79, blue: 0.95),
+        btnOffTop: Color(red: 0.60, green: 0.11, blue: 0.16),
+        btnOffBottom: Color(red: 0.37, green: 0.05, blue: 0.09),
+        onAccent: Color(red: 0.04, green: 0.09, blue: 0.16)
+    )
+
+    static func forPerpVenue(_ id: String) -> ThemeSpec {
+        switch id {
+        case "dydx": return .dydx
+        case "aster": return .aster
+        case "lighter": return .lighter
+        default: return .hl
+        }
+    }
 }
 
 // MARK: - Models
@@ -425,6 +479,7 @@ struct WindowAccessor: NSViewRepresentable {
 
     func configure(_ win: NSWindow?) {
         guard let win else { return }
+        Task { @MainActor in MenuBarController.shared.registerMainWindow(win) }
         if win.styleMask != [.borderless] { win.styleMask = [.borderless] }
         let desiredLevel: NSWindow.Level = pinned ? .floating : .normal
         if win.level != desiredLevel { win.level = desiredLevel }
@@ -545,7 +600,14 @@ final class WidgetViewModel: ObservableObject {
     @Published var lastActionNote = ""
     @Published var hlWarning = ""
     @Published var pinned = true
+    @Published var surface: String {
+        didSet {
+            UserDefaults.standard.set(surface, forKey: "widget_surface_mode_v1")
+            Task { @MainActor in MenuBarController.shared.applySurfaceMode(self.surface) }
+        }
+    }
     private var timer: Task<Void, Never>?
+    static let shared = WidgetViewModel()
     private var refreshing = false
     private var hlRefreshing = false
     private var venueRefreshing = false
@@ -571,6 +633,12 @@ final class WidgetViewModel: ObservableObject {
         if let idx = args.firstIndex(of: "-venue"), idx + 1 < args.count, Self.paperVenueIds.contains(args[idx + 1]) {
             mode = .hyperliquid
             perpVenue = args[idx + 1]
+        }
+        if let idx = args.firstIndex(of: "-surface"), idx + 1 < args.count {
+            surface = args[idx + 1] == "window" ? "window" : "menubar"
+        } else {
+            let saved = UserDefaults.standard.string(forKey: "widget_surface_mode_v1") ?? "menubar"
+            surface = saved == "window" ? "window" : "menubar"
         }
     }
 
@@ -1352,14 +1420,20 @@ struct SparklineView: View {
 // MARK: - Main View
 
 struct AutoTraderWidgetView: View {
-    @StateObject private var vm = WidgetViewModel()
+    var inPopover: Bool = false
+    @StateObject private var vm: WidgetViewModel = .shared
+    @Environment(\.openWindow) private var openWindow
     @State private var tab: Int = CommandLine.arguments.contains("-historyTab") ? 1 : 0
     @State private var confirmingKill = false
     @State private var killHovered = false
+    @State private var showVenueMenu = false
+    @State private var hoveredVenueId: String? = nil
+    @State private var venueBtnHovered = false
 
     private var isHL: Bool { vm.mode == .hyperliquid }
     private var isPaperVenue: Bool { isHL && vm.perpVenue != "hl" }
-    private var theme: ThemeSpec { isHL ? .hl : .pm }
+    private var theme: ThemeSpec { isHL ? ThemeSpec.forPerpVenue(vm.perpVenue) : .pm }
+    private let brightShort = Color(red: 1.0, green: 0.40, blue: 0.42)
 
     private var isLiveRunning: Bool {
         guard let s = vm.snap else { return false }
@@ -1375,7 +1449,7 @@ struct AutoTraderWidgetView: View {
             guard let s = vm.hl else { return "LOADING" }
             if s.halted { return "HALTED" }
             if s.automation.running { return "LIVE" }
-            if !s.positions.isEmpty { return "SL/TP ONLY" }
+            if !s.positions.isEmpty { return "SL·TP" }
             if s.stopped { return "STOPPED" }
             return "IDLE"
         }
@@ -1417,18 +1491,9 @@ struct AutoTraderWidgetView: View {
     }
 
     private var rootHeight: CGFloat {
-        if vm.compact {
-            if isHL || isPaperVenue { return 430 }
-            let n = min(max(vm.snap?.open_bets.count ?? 0, 1), 8)
-            return min(545, max(300, 172 + CGFloat(n) * 47))
-        }
-        if !isHL && !isPaperVenue && tab == 0, let bets = vm.snap?.open_bets, !bets.isEmpty {
-            let n = min(bets.count, 8)
-            let needed = 470 + CGFloat(n) * 108
-            let cap = max(700, min(1040, (NSScreen.screens.first?.visibleFrame.height ?? 1130) - 90))
-            return min(cap, max(700, needed))
-        }
-        return 700
+        let avail = (NSScreen.screens.first?.visibleFrame.height ?? 1130) - 80
+        if vm.compact { return min(450, max(400, avail)) }
+        return min(720, max(560, avail))
     }
 
     var body: some View {
@@ -1451,29 +1516,28 @@ struct AutoTraderWidgetView: View {
             VStack(spacing: 0) {
                 headerBar
                     .padding(.top, 12)
-                    .padding(.bottom, 9)
+                    .padding(.bottom, 10)
                 HStack(spacing: 8) {
                     modeSwitcher
                     densitySwitcher
                 }
                 .padding(.horizontal, 18)
-                .padding(.bottom, isHL ? 8 : 9)
-                if isHL {
-                    perpVenueSwitcher
-                        .padding(.horizontal, 18)
-                        .padding(.bottom, 7)
+                .padding(.bottom, 10)
+                Group {
+                    if isPaperVenue {
+                        venuePaperContent
+                    } else if vm.compact {
+                        compactContent
+                    } else if isHL {
+                        hlContent
+                    } else {
+                        pmContent
+                    }
                 }
-                if isPaperVenue {
-                    venuePaperContent
-                } else if vm.compact {
-                    compactContent
-                } else if isHL {
-                    hlContent
-                } else {
-                    pmContent
-                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .layoutPriority(1)
             }
-            .frame(maxHeight: .infinity, alignment: .top)
+            .frame(width: 380, height: rootHeight, alignment: .top)
         }
         .frame(width: 380, height: rootHeight)
         .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
@@ -1487,11 +1551,36 @@ struct AutoTraderWidgetView: View {
                     lineWidth: 1
                 )
         )
-        .background(WindowAccessor(pinned: $vm.pinned, compact: $vm.compact, contentHeight: rootHeight))
+        .background {
+            if !inPopover {
+                WindowAccessor(pinned: $vm.pinned, compact: $vm.compact, contentHeight: rootHeight)
+            }
+        }
+        .overlay(alignment: .topLeading) {
+            if showVenueMenu {
+                ZStack(alignment: .topLeading) {
+                    Color.black.opacity(0.001)
+                        .frame(width: 380, height: rootHeight)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            withAnimation(.easeOut(duration: 0.12)) { showVenueMenu = false }
+                        }
+                    venueDropdownCard
+                        .offset(x: 100, y: 38)
+                }
+                .transition(.opacity.combined(with: .scale(scale: 0.96, anchor: .topLeading)))
+            }
+        }
+        .animation(.spring(response: 0.22, dampingFraction: 0.88), value: showVenueMenu)
+        .onChange(of: vm.mode) { showVenueMenu = false }
+        .onChange(of: vm.perpVenue) { showVenueMenu = false }
         .animation(.easeInOut(duration: 0.25), value: vm.mode)
         .animation(.easeInOut(duration: 0.22), value: vm.compact)
         .animation(.easeInOut(duration: 0.18), value: confirmingKill)
         .task {
+            MenuBarController.shared.setup()
+            MenuBarController.shared.openWindowAction = { openWindow(id: "main") }
+            MenuBarController.shared.applySurfaceMode(vm.surface)
             vm.startPolling()
             if CommandLine.arguments.contains("-settings") {
                 SettingsWindowController.shared.show()
@@ -1501,43 +1590,33 @@ struct AutoTraderWidgetView: View {
 
     // MARK: Header & mode switcher
 
-    private var headerBar: some View {
-        HStack(spacing: 6) {
-            RoundedRectangle(cornerRadius: 2.5, style: .continuous)
-                .fill(theme.gradient)
-                .frame(width: 9, height: 9)
-            Text(isHL ? "HYPERLIQUID" : "AUTOTRADER")
-                .font(.system(size: 11.5, weight: .bold))
-                .tracking(1.4)
-                .lineLimit(1)
-                .fixedSize()
-                .foregroundStyle(Palette.textPrimary)
+    private var currentVenueMeta: (id: String, label: String, icon: String) {
+        Self.paperVenueMeta.first(where: { $0.id == vm.perpVenue }) ?? Self.paperVenueMeta[0]
+    }
 
-            if isHL {
-                Text("MOCK USDC")
-                    .font(.system(size: 7.5, weight: .heavy))
-                    .tracking(0.4)
-                    .lineLimit(1)
-                    .fixedSize()
-                    .foregroundStyle(theme.accent)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(theme.accent.opacity(0.16), in: Capsule())
-            } else {
-                Text("REAL $")
-                    .font(.system(size: 8, weight: .heavy))
-                    .tracking(0.6)
-                    .lineLimit(1)
-                    .fixedSize()
-                    .foregroundStyle(Color.white)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(theme.accent.opacity(0.85), in: Capsule())
-            }
+    private var headerBar: some View {
+        HStack(spacing: 7) {
+            BrandIcon(name: isHL ? currentVenueMeta.icon : "polymarket", size: 18)
+                .help(isHL ? currentVenueMeta.label : "Polymarket")
+
+            Image(systemName: isHL ? "flask.fill" : "banknote.fill")
+                .font(.system(size: 10.5, weight: .bold))
+                .foregroundStyle(isHL ? theme.accent : Color.white)
+                .frame(width: 20, height: 20)
+                .background(isHL ? theme.accent.opacity(0.16) : theme.accent.opacity(0.88), in: Circle())
+                .help(isHL
+                    ? (isPaperVenue
+                        ? "\(currentVenueMeta.label) — simulated paper fills on public market data ($0 real money, no API keys)"
+                        : "Mock USDC — Hyperliquid testnet mock orders ($0 real money)")
+                    : "Real money — live USDC on Polymarket")
 
             killSwitchPill
 
-            Spacer()
+            if isHL {
+                perpVenueMenuButton
+            }
+
+            Spacer(minLength: 6)
 
             IconActionButton(
                 icon: "gearshape",
@@ -1559,13 +1638,27 @@ struct AutoTraderWidgetView: View {
                 Task { await vm.refresh() }
             }
 
-            IconActionButton(
-                icon: vm.pinned ? "pin.fill" : "pin",
-                tint: vm.pinned ? theme.accent : Palette.textSecondary,
-                size: 24,
-                help: "Pin always on top"
-            ) {
-                vm.pinned.toggle()
+            if vm.surface != "window" || !inPopover {
+                IconActionButton(
+                    icon: vm.surface == "window" ? "menubar.rectangle" : "macwindow",
+                    tint: Palette.textSecondary,
+                    hoverTint: theme.accent,
+                    size: 24,
+                    help: vm.surface == "window" ? "Switch to menu bar (top-right of screen)" : "Switch to floating desktop window"
+                ) {
+                    vm.surface = vm.surface == "window" ? "menubar" : "window"
+                }
+            }
+
+            if vm.surface == "window" && !inPopover {
+                IconActionButton(
+                    icon: vm.pinned ? "pin.fill" : "pin",
+                    tint: vm.pinned ? theme.accent : Palette.textSecondary,
+                    size: 24,
+                    help: "Pin always on top"
+                ) {
+                    vm.pinned.toggle()
+                }
             }
 
             IconActionButton(
@@ -1574,9 +1667,13 @@ struct AutoTraderWidgetView: View {
                 hoverTint: Color.white,
                 hoverBg: Palette.danger.opacity(0.25),
                 size: 24,
-                help: "Close widget (bots keep running)"
+                help: (inPopover || vm.surface != "window") ? "Close popover (bots keep running — right-click menu bar icon to quit)" : "Hide window to menu bar (bots keep running)"
             ) {
-                NSApplication.shared.terminate(nil)
+                if inPopover {
+                    MenuBarController.shared.closePopover()
+                } else {
+                    vm.surface = "menubar"
+                }
             }
         }
         .padding(.horizontal, 18)
@@ -1616,21 +1713,25 @@ struct AutoTraderWidgetView: View {
             }
         } label: {
             HStack(spacing: 4.5) {
-                if vm.busy {
-                    ProgressView().controlSize(.mini).scaleEffect(0.6).frame(width: 10, height: 10)
-                } else if confirmingKill {
-                    RoundedRectangle(cornerRadius: 1.5, style: .continuous).fill(Color.white).frame(width: 7, height: 7)
-                } else if killIsRunning && killHovered {
-                    Image(systemName: "power").font(.system(size: 8.5, weight: .black))
-                } else if !killIsRunning {
-                    Image(systemName: "play.fill").font(.system(size: 7.5, weight: .bold))
-                } else {
-                    Circle().fill(killPillColor).frame(width: 5, height: 5)
+                Group {
+                    if vm.busy {
+                        ProgressView().controlSize(.mini).scaleEffect(0.6)
+                    } else if confirmingKill {
+                        RoundedRectangle(cornerRadius: 1.5, style: .continuous).fill(Color.white).frame(width: 7, height: 7)
+                    } else if killIsRunning && killHovered {
+                        Image(systemName: "power").font(.system(size: 8.5, weight: .black))
+                    } else if !killIsRunning {
+                        Image(systemName: "play.fill").font(.system(size: 7.5, weight: .bold))
+                    } else {
+                        Circle().fill(killPillColor).frame(width: 5, height: 5)
+                    }
                 }
+                .frame(width: 10, height: 10)
                 Text(confirmingKill ? "STOP?" : statusLabel)
-                    .font(.system(size: confirmingKill ? 8.5 : 9.5, weight: confirmingKill ? .heavy : .semibold))
-                    .tracking(0.7)
+                    .font(.system(size: 9, weight: confirmingKill ? .heavy : .semibold))
+                    .tracking(0.4)
                     .lineLimit(1)
+                    .frame(width: 54, alignment: .center)
                     .foregroundStyle(confirmingKill ? Color.white : killPillColor)
             }
             .fixedSize()
@@ -1664,39 +1765,107 @@ struct AutoTraderWidgetView: View {
         )
     }
 
-    // MARK: Multi-DEX paper venue switcher & content
+    // MARK: Multi-DEX venue menu & content
+    // Primary perp venue is Hyperliquid Testnet. Additional paper DEXs live in the compact
+    // venue menu; add a venue by registering a backend adapter + brand PNG and appending here.
 
-    private static let paperVenueMeta: [(id: String, label: String)] = [
-        ("hl", "HL Testnet"), ("dydx", "dYdX"), ("aster", "Aster"), ("lighter", "Lighter")
+    static let paperVenueMeta: [(id: String, label: String, icon: String)] = [
+        ("hl", "Hyperliquid Testnet", "hyperliquid"),
+        ("dydx", "dYdX", "dydx"),
+        ("aster", "Aster", "aster"),
+        ("lighter", "Lighter", "lighter")
     ]
 
-    private var perpVenueSwitcher: some View {
-        HStack(spacing: 3) {
-            ForEach(Self.paperVenueMeta, id: \.id) { item in
-                let sel = vm.perpVenue == item.id
+    private var perpVenueMenuButton: some View {
+        Button {
+            withAnimation(.spring(response: 0.22, dampingFraction: 0.88)) { showVenueMenu.toggle() }
+        } label: {
+            Image(systemName: "chevron.down")
+                .font(.system(size: 8.5, weight: .bold))
+                .rotationEffect(.degrees(showVenueMenu ? 180 : 0))
+                .foregroundStyle(showVenueMenu || venueBtnHovered ? theme.accent : Palette.textSecondary)
+                .frame(width: 20, height: 20)
+                .background(showVenueMenu ? theme.accent.opacity(0.20) : Color.white.opacity(venueBtnHovered ? 0.14 : 0.07), in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(PressScaleStyle(scale: 0.94))
+        .onHover { h in
+            venueBtnHovered = h
+            if h { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
+        }
+        .help("Perp venue: \(currentVenueMeta.label). Click to switch — Hyperliquid Testnet runs mock exchange orders; other DEXs are optional simulated paper sleeves on live public prices ($0 real, no API keys).")
+    }
+
+    private var venueDropdownCard: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Text("PERP VENUE")
+                .font(.system(size: 7, weight: .bold))
+                .tracking(0.6)
+                .foregroundStyle(Palette.textTertiary)
+                .padding(.horizontal, 8)
+                .padding(.top, 3)
+                .padding(.bottom, 4)
+            ForEach(Array(Self.paperVenueMeta.enumerated()), id: \.element.id) { idx, item in
+                if idx == 1 {
+                    Rectangle().fill(Palette.hairline).frame(height: 1).padding(.horizontal, 6).padding(.vertical, 2)
+                }
+                let selected = vm.perpVenue == item.id
+                let rowHovered = hoveredVenueId == item.id
                 Button {
+                    hoveredVenueId = nil
+                    NSCursor.arrow.set()
+                    withAnimation(.spring(response: 0.2, dampingFraction: 0.9)) { showVenueMenu = false }
                     withAnimation(.easeOut(duration: 0.18)) { vm.setPerpVenue(item.id) }
                 } label: {
-                    Text(item.label)
-                        .font(.system(size: 9.5, weight: sel ? .bold : .semibold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        .foregroundStyle(sel ? Color(red: 0.01, green: 0.13, blue: 0.08) : Palette.textSecondary)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 22)
-                        .background(
-                            sel ? AnyShapeStyle(LinearGradient(colors: [theme.btnOnTop, theme.btnOnBottom], startPoint: .topLeading, endPoint: .bottomTrailing)) : AnyShapeStyle(Color.clear)
-                        )
-                        .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                        .contentShape(Rectangle())
+                    HStack(spacing: 6) {
+                        BrandIcon(name: item.icon, size: 13)
+                            .frame(width: 13, height: 13)
+                        Text(item.id == "hl" ? "Hyperliquid" : item.label)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(selected ? theme.accent : (rowHovered ? Color.white : Palette.textPrimary))
+                            .lineLimit(1)
+                            .fixedSize()
+                        Spacer(minLength: 4)
+                        Image(systemName: selected ? "checkmark" : "chevron.right")
+                            .font(.system(size: selected ? 9.5 : 7.5, weight: .bold))
+                            .foregroundStyle(theme.accent)
+                            .opacity(selected || rowHovered ? (selected ? 1 : 0.55) : 0)
+                            .frame(width: 10)
+                    }
+                    .padding(.horizontal, 7)
+                    .frame(width: 132, height: 27, alignment: .leading)
+                    .background(
+                        selected
+                            ? theme.accent.opacity(rowHovered ? 0.24 : 0.13)
+                            : Color.white.opacity(rowHovered ? 0.10 : 0),
+                        in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .stroke(theme.accent.opacity(rowHovered ? 0.22 : 0), lineWidth: 0.7)
+                    )
+                    .contentShape(Rectangle())
                 }
-                .buttonStyle(PressScaleStyle(scale: 0.97))
-                .help(item.id == "hl" ? "Hyperliquid testnet mock orders (official testnet exchange)" : "\(item.label) perpetuals — real-time public market data with simulated paper fills ($0 real money, no API keys)")
+                .buttonStyle(.plain)
+                .onHover { h in
+                    withAnimation(.easeOut(duration: 0.1)) {
+                        if h { hoveredVenueId = item.id }
+                        else if hoveredVenueId == item.id { hoveredVenueId = nil }
+                    }
+                    if h { NSCursor.pointingHand.set() } else { NSCursor.arrow.set() }
+                }
+                .help(item.id == "hl" ? "Hyperliquid Testnet (MOCK) — mock exchange orders via testnet API ($0 real)" : "\(item.label) (PAPER) — simulated paper sleeve on live public prices ($0 real, no API keys)")
             }
         }
-        .padding(3)
-        .background(Color.black.opacity(0.30), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(theme.accent.opacity(0.22), lineWidth: 0.8))
+        .onDisappear { hoveredVenueId = nil }
+        .padding(4)
+        .frame(width: 140)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(LinearGradient(colors: [theme.bgTop.opacity(0.99), theme.bgBottom.opacity(0.99)], startPoint: .topLeading, endPoint: .bottomTrailing))
+        )
+        .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(theme.accent.opacity(0.32), lineWidth: 0.8))
+        .shadow(color: Color.black.opacity(0.55), radius: 16, y: 7)
     }
 
     @ViewBuilder
@@ -1705,15 +1874,15 @@ struct AutoTraderWidgetView: View {
         VStack(spacing: 7) {
             VStack(spacing: 6) {
                 HStack {
-                    MicroLabel("\(s?.display_name.uppercased() ?? vm.perpVenue.uppercased()) · SIMULATED PERPS", color: theme.accent.opacity(0.95))
+                    MicroLabel("\(currentVenueMeta.label.uppercased()) · PAPER", color: theme.accent.opacity(0.95))
+                        .help("\(s?.display_name ?? vm.perpVenue) — simulated paper fills ($0 real)")
                     Spacer()
-                    Text("PAPER · $0 REAL")
-                        .font(.system(size: 8, weight: .heavy))
-                        .tracking(0.4)
-                        .foregroundStyle(Color(red: 0.01, green: 0.13, blue: 0.08))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(theme.accent, in: Capsule())
+                    Image(systemName: "flask.fill")
+                        .font(.system(size: 9.5, weight: .bold))
+                        .foregroundStyle(theme.accent)
+                        .frame(width: 20, height: 20)
+                        .background(theme.accent.opacity(0.14), in: Circle())
+                        .help("Simulated paper sleeve — live public prices, local fills ($0 real money)")
                 }
                 HStack(alignment: .lastTextBaseline) {
                     VStack(alignment: .leading, spacing: 1) {
@@ -1817,8 +1986,8 @@ struct AutoTraderWidgetView: View {
                 .frame(width: 352)
             }
             .frame(width: 352)
-            .frame(height: vm.compact ? 102 : 224, alignment: .top)
-            .frame(maxWidth: .infinity)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .layoutPriority(1)
 
             if let s {
                 HStack {
@@ -1842,7 +2011,7 @@ struct AutoTraderWidgetView: View {
                     .frame(maxWidth: .infinity)
                 } else {
                     VStack(spacing: 4) {
-                        ForEach(Array(s.closed.prefix(vm.compact ? 1 : 5))) { c in
+                        ForEach(Array(s.closed.prefix(vm.compact ? 1 : 3))) { c in
                             HStack(spacing: 6) {
                                 Circle().fill(c.pnl >= 0 ? theme.accent : Palette.danger).frame(width: 5, height: 5)
                                 Text(c.coin).font(.system(size: 9.5, weight: .bold)).foregroundStyle(Palette.textPrimary).frame(width: 36, alignment: .leading)
@@ -1863,47 +2032,61 @@ struct AutoTraderWidgetView: View {
             }
         }
         .frame(width: 380)
-        .padding(.bottom, 6)
+        .frame(maxHeight: .infinity, alignment: .top)
+        .padding(.bottom, 8)
     }
 
     private func paperPosRow(_ p: VenuePaperPosition, compact: Bool) -> some View {
         let long = p.side == "BUY"
-        let sideColor = long ? theme.accent : Palette.danger
         return HStack(spacing: 8) {
-            CoinIcon(symbol: p.coin, size: 24, customTip: "\(p.coin) on \(vm.venueSnap?.display_name ?? vm.perpVenue) · SL \(fmtPrice(p.sl_price)) / TP \(fmtPrice(p.tp_price))")
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
-                    Text(long ? "LONG" : "SHORT")
-                        .font(.system(size: 7.5, weight: .heavy))
-                        .foregroundStyle(sideColor)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1)
-                        .background(sideColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 3))
-                    Text("\(Int(p.leverage))x").font(.system(size: 8, weight: .bold, design: .monospaced)).foregroundStyle(Palette.textSecondary)
-                    Text(p.coin).font(.system(size: 9.5, weight: .bold)).foregroundStyle(Palette.textPrimary)
-                }
-                Text("SL \(fmtPrice(p.sl_price)) · TP \(fmtPrice(p.tp_price))")
-                    .font(.system(size: 8, weight: .medium, design: .monospaced))
-                    .foregroundStyle(Palette.textTertiary)
+            CoinIcon(symbol: p.coin, size: 26, customTip: "\(p.coin) on \(vm.venueSnap?.display_name ?? vm.perpVenue) · simulated paper position")
+            VStack(alignment: .leading, spacing: 3) {
+                Text("\(String(format: "%.4g", p.size)) \(p.coin)")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Palette.textPrimary)
                     .lineLimit(1)
                     .minimumScaleFactor(0.8)
+                Text("@ \(fmtPrice(p.entry_price))")
+                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Palette.textSecondary)
+                    .lineLimit(1)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            VStack(alignment: .trailing, spacing: 2) {
-                Text(String(format: "%+.3f", p.upnl))
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
+            .frame(width: 84, alignment: .leading)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(long ? "LONG" : "SHORT")
+                    .font(.system(size: 11.5, weight: .bold))
+                    .foregroundStyle(long ? theme.accent : brightShort)
+                Text("\(Int(p.leverage))x")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Palette.textSecondary)
+            }
+            .frame(width: 47, alignment: .leading)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 4) {
+                    Text("SL").font(.system(size: 8.5, weight: .heavy)).foregroundStyle(Palette.textTertiary)
+                    Text(fmtPrice(p.sl_price)).font(.system(size: 9.5, weight: .medium, design: .monospaced)).foregroundStyle(Palette.textPrimary)
+                }
+                HStack(spacing: 4) {
+                    Text("TP").font(.system(size: 8.5, weight: .heavy)).foregroundStyle(theme.accent.opacity(0.85))
+                    Text(fmtPrice(p.tp_price)).font(.system(size: 9.5, weight: .medium, design: .monospaced)).foregroundStyle(Palette.textPrimary)
+                }
+            }
+            .frame(width: 78, alignment: .leading)
+            Spacer(minLength: 2)
+            VStack(alignment: .trailing, spacing: 3) {
+                Text(String(format: "%+.2f", p.upnl))
+                    .font(.system(size: 12.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(p.upnl >= 0 ? theme.accent : Palette.danger)
                     .lineLimit(1)
-                Text("@ \(fmtPrice(p.mark_price)) · ROE \(String(format: "%+.1f", p.roe_pct))%")
-                    .font(.system(size: 7.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(Palette.textTertiary)
+                Text(String(format: "%+.1f%%", p.roe_pct))
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle((p.upnl >= 0 ? theme.accent : Palette.danger).opacity(0.88))
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
             }
-            .frame(width: 118, alignment: .trailing)
+            .frame(width: 62, alignment: .trailing)
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, compact ? 5 : 6)
+        .padding(.horizontal, 9)
+        .padding(.vertical, compact ? 6 : 7)
         .frame(width: 352)
         .bentoSurface(radius: 10, hoverable: false, tint: theme.accent)
         .help("\(p.coin) \(p.side) \(String(format: "%.5g", p.size)) @ \(fmtPrice(p.entry_price))\nSL \(fmtPrice(p.sl_price)) (\(String(format: "%+.2f", p.sl_pct))% from entry) · TP \(fmtPrice(p.tp_price)) (\(String(format: "%+.2f", p.tp_pct))%)\nMargin $\(String(format: "%.2f", p.margin_usd)) · risk $\(String(format: "%.2f", p.risk_usd)) · \(p.age_min)m old · simulated paper position")
@@ -1911,40 +2094,38 @@ struct AutoTraderWidgetView: View {
 
     private var densitySwitcher: some View {
         HStack(spacing: 2) {
-            densitySegment(title: "Full", isOn: !vm.compact) {
-                withAnimation(.easeOut(duration: 0.2)) { vm.compact = false }
+            densitySegment(icon: "list.bullet", isOn: vm.compact, tip: "Compact view — balance, free margin, uPnL and open trades") {
+                withAnimation(.easeOut(duration: 0.18)) { vm.compact = true }
             }
-            densitySegment(title: "Compact", isOn: vm.compact) {
-                withAnimation(.easeOut(duration: 0.2)) { vm.compact = true }
+            densitySegment(icon: "square.grid.2x2", isOn: !vm.compact, tip: "Full view — budgets, risk guards, all tabs and detail cards") {
+                withAnimation(.easeOut(duration: 0.18)) { vm.compact = false }
             }
         }
         .padding(3)
-        .frame(width: 106, height: 36)
+        .frame(width: 76, height: 36)
         .background(Color.black.opacity(0.30), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(theme.accent.opacity(0.24), lineWidth: 0.8))
     }
 
-    private func densitySegment(title: String, isOn: Bool, action: @escaping () -> Void) -> some View {
+    private func densitySegment(icon: String, isOn: Bool, tip: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(title)
-                .font(.system(size: 9, weight: .bold))
-                .lineLimit(1)
-                .minimumScaleFactor(0.8)
-                .foregroundStyle(isOn ? (isHL ? Color(red: 0.01, green: 0.14, blue: 0.08) : Color.white) : Palette.textSecondary)
+            Image(systemName: icon)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(isOn ? theme.onAccent : Palette.textSecondary)
                 .frame(maxWidth: .infinity)
                 .frame(height: 28)
                 .background(isOn ? AnyShapeStyle(LinearGradient(colors: [theme.btnOnTop, theme.btnOnBottom], startPoint: .topLeading, endPoint: .bottomTrailing)) : AnyShapeStyle(Color.clear))
                 .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
                 .contentShape(Rectangle())
         }
-        .buttonStyle(PressScaleStyle(scale: 0.97))
-        .help(title == "Full" ? "Full view: budgets, slots, all tabs & detail cards (380×700)" : "Compact view: balance, free margin, uPnL and open trades in a tight 380×430 layout")
+        .buttonStyle(PressScaleStyle(scale: 0.95))
+        .help(tip)
     }
 
     private var modeSwitcher: some View {
         HStack(spacing: 4) {
-            modeButton(m: .polymarket, title: "Polymarket", monogram: "A", statusColor: pmStatusColor)
-            modeButton(m: .hyperliquid, title: "Hyperliquid", monogram: "H", statusColor: hlStatusColor)
+            modeButton(m: .polymarket, title: "Prediction", statusColor: pmStatusColor)
+            modeButton(m: .hyperliquid, title: "PerpDEX", statusColor: hlStatusColor)
         }
         .padding(4)
         .frame(maxWidth: .infinity)
@@ -1952,28 +2133,19 @@ struct AutoTraderWidgetView: View {
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(theme.accent.opacity(0.24), lineWidth: 0.8))
     }
 
-    private func modeButton(m: WidgetMode, title: String, monogram: String, statusColor: Color) -> some View {
+    private func modeButton(m: WidgetMode, title: String, statusColor: Color) -> some View {
         let selected = vm.mode == m
-        let t = m == .polymarket ? ThemeSpec.pm : ThemeSpec.hl
-        let fg: Color = selected ? (m == .hyperliquid ? Color(red: 0.01, green: 0.13, blue: 0.08) : Color.white) : Palette.textSecondary
+        let t = m == .polymarket ? ThemeSpec.pm : theme
         return Button {
+            showVenueMenu = false
             withAnimation(.easeOut(duration: 0.18)) { vm.setMode(m) }
         } label: {
-            HStack(spacing: 7) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        .fill(selected ? Color.black.opacity(m == .hyperliquid ? 0.15 : 0.18) : t.accent.opacity(0.16))
-                        .frame(width: 19, height: 19)
-                    Text(monogram)
-                        .font(.system(size: 10.5, weight: .heavy))
-                        .foregroundStyle(selected ? fg : t.accent)
-                }
+            HStack(spacing: 6) {
                 Text(title)
-                    .font(.system(size: 10.5, weight: .bold))
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(selected ? t.onAccent : Palette.textSecondary)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                    .foregroundStyle(fg)
-                Circle().fill(statusColor).frame(width: 5.5, height: 5.5)
+                Circle().fill(selected ? statusColor : statusColor.opacity(0.85)).frame(width: 5.5, height: 5.5)
             }
             .frame(maxWidth: .infinity)
             .frame(height: 28)
@@ -1991,6 +2163,7 @@ struct AutoTraderWidgetView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(PressScaleStyle(scale: 0.98))
+        .help(m == .polymarket ? "Polymarket — prediction markets (real money)" : "Hyperliquid — perpetual futures (testnet mock orders; optional simulated DEX paper sleeves via header menu)")
     }
 
     // MARK: Compact content (balance / margin / uPnL / trades)
@@ -2185,7 +2358,7 @@ struct AutoTraderWidgetView: View {
                         .font(.system(size: 9, weight: .heavy, design: .monospaced))
                         .foregroundStyle(theme.accent)
                     Spacer()
-                    Text("click \(statusLabel) to toggle bot")
+                    Text("click status pill to toggle")
                         .font(.system(size: 8, weight: .medium))
                         .foregroundStyle(Palette.textTertiary)
                 }
@@ -2220,44 +2393,53 @@ struct AutoTraderWidgetView: View {
 
     private func hlCompactPosRow(_ p: HlPosition) -> some View {
         let long = p.side == "BUY"
-        let sideColor = long ? theme.accent : Palette.danger
+        let sideColor = long ? theme.accent : brightShort
         let upCol = p.upnl >= 0 ? theme.accent : Palette.danger
+        let tasteTip = p.tranches.map { " · TASTE \($0)/\(p.max_tranches ?? 3)" } ?? ""
         return HStack(spacing: 8) {
-            CoinIcon(symbol: p.coin, size: 24)
-            VStack(alignment: .leading, spacing: 2.5) {
-                HStack(spacing: 4) {
-                    Text(long ? "LONG" : "SHORT")
-                        .font(.system(size: 8, weight: .heavy))
-                        .foregroundStyle(sideColor)
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 1.5)
-                        .background(sideColor.opacity(0.15), in: RoundedRectangle(cornerRadius: 3))
-                    Text("\(Int(p.leverage))x")
-                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
-                        .foregroundStyle(Palette.textSecondary)
-                    if let tr = p.tranches {
-                        Text("TASTE \(tr)/\(p.max_tranches ?? 3)")
-                            .font(.system(size: 7.5, weight: .heavy))
-                            .foregroundStyle(theme.accent)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(theme.accent.opacity(0.15), in: Capsule())
-                    }
-                    if !p.protected {
-                        Image(systemName: "exclamationmark.shield.fill").font(.system(size: 9)).foregroundStyle(Palette.danger)
-                    }
-                }
-                Text("\(fmtPrice(p.size)) @ \(fmtPrice(p.entry_price))")
-                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(Palette.textPrimary.opacity(0.92))
+            CoinIcon(symbol: p.coin, size: 26)
+            VStack(alignment: .leading, spacing: 3) {
+                Text("\(String(format: "%.4g", p.size)) \(p.coin)")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundStyle(Palette.textPrimary)
                     .lineLimit(1)
-                HStack(spacing: 5) {
-                    Image(systemName: p.protected ? "checkmark.shield.fill" : "shield.slash")
-                        .font(.system(size: 7.5))
-                        .foregroundStyle(p.protected ? theme.accent : Palette.danger)
-                    Text("SL \(p.sl_price.map(fmtPrice) ?? "—") · TP \(p.tp_price.map(fmtPrice) ?? "—")")
-                        .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                        .foregroundStyle(Palette.textSecondary)
+                    .minimumScaleFactor(0.8)
+                Text("@ \(fmtPrice(p.entry_price))")
+                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Palette.textSecondary)
+                    .lineLimit(1)
+            }
+            .frame(width: 80, alignment: .leading)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(long ? "LONG" : "SHORT")
+                    .font(.system(size: 11.5, weight: .bold))
+                    .foregroundStyle(sideColor)
+                    .lineLimit(1)
+                Text("\(Int(p.leverage))x")
+                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(Palette.textSecondary)
+                    .lineLimit(1)
+            }
+            .frame(width: 47, alignment: .leading)
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 4) {
+                    Text("SL")
+                        .font(.system(size: 8.5, weight: .heavy))
+                        .foregroundStyle(p.protected ? Palette.textTertiary : brightShort)
+                        .frame(width: 14, alignment: .leading)
+                    Text(p.sl_price.map(fmtPrice) ?? "—")
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Palette.textPrimary)
+                        .lineLimit(1)
+                }
+                HStack(spacing: 4) {
+                    Text("TP")
+                        .font(.system(size: 8.5, weight: .heavy))
+                        .foregroundStyle(theme.accent.opacity(0.85))
+                        .frame(width: 14, alignment: .leading)
+                    Text(p.tp_price.map(fmtPrice) ?? "—")
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(Palette.textPrimary)
                         .lineLimit(1)
                 }
             }
@@ -2267,14 +2449,16 @@ struct AutoTraderWidgetView: View {
                     .font(.system(size: 13, weight: .bold))
                     .monospacedDigit()
                     .foregroundStyle(upCol)
-                Text(String(format: "%+.2f%% ROE", p.roe_pct))
-                    .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                Text(String(format: "%+.2f%%", p.roe_pct))
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                     .foregroundStyle(upCol.opacity(0.88))
             }
+            .frame(width: 56, alignment: .trailing)
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 7)
         .bentoSurface(radius: 10, hoverable: false, tint: theme.accent)
+        .help("\(p.coin) \(long ? "LONG" : "SHORT") \(Int(p.leverage))x — \(String(format: "%.6g", p.size)) @ \(fmtPrice(p.entry_price))\nSL \(p.sl_price.map(fmtPrice) ?? "—") · TP \(p.tp_price.map(fmtPrice) ?? "—") · ROE \(String(format: "%+.2f", p.roe_pct))%\(tasteTip)\(p.protected ? " · SL/TP protected" : " · UNPROTECTED — no resting stop order")")
     }
 
     private func hlCompactClosedRow(_ c: HlClosed) -> some View {
@@ -2366,32 +2550,34 @@ struct AutoTraderWidgetView: View {
 
     @ViewBuilder
     private var pmContent: some View {
-        heroSection
-            .padding(.horizontal, 18)
-            .padding(.bottom, 10)
-        budgetGrid
-            .padding(.horizontal, 18)
-            .padding(.bottom, 10)
-        if let s = vm.snap, s.halted {
-            haltBanner(s.halt_reason ?? "")
+        VStack(spacing: 0) {
+            heroSection
                 .padding(.horizontal, 18)
-                .padding(.top, 8)
-        }
-        if !vm.lastActionNote.isEmpty {
-            Text(vm.lastActionNote)
-                .font(.system(size: 10.5, weight: .medium))
-                .foregroundStyle(theme.accent)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.bottom, 10)
+            budgetGrid
                 .padding(.horizontal, 18)
-                .padding(.top, 6)
+                .padding(.bottom, 10)
+            if let s = vm.snap, s.halted {
+                haltBanner(s.halt_reason ?? "")
+                    .padding(.horizontal, 18)
+                    .padding(.top, 8)
+            }
+            if !vm.lastActionNote.isEmpty {
+                Text(vm.lastActionNote)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(theme.accent)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 18)
+                    .padding(.top, 6)
+            }
+            tabBar
+                .padding(.horizontal, 18)
+                .padding(.top, 10)
+            content
+                .padding(.horizontal, 18)
+                .padding(.top, 10)
+                .padding(.bottom, 14)
         }
-        tabBar
-            .padding(.horizontal, 18)
-            .padding(.top, 10)
-        content
-            .padding(.horizontal, 18)
-            .padding(.top, 10)
-            .padding(.bottom, 14)
     }
 
     private var verticalDivider: some View {
@@ -2719,50 +2905,52 @@ struct AutoTraderWidgetView: View {
 
     @ViewBuilder
     private var hlContent: some View {
-        hlHero
-            .padding(.horizontal, 18)
-            .padding(.bottom, 7)
-        hlMiniGrid
-            .padding(.horizontal, 18)
-            .padding(.bottom, 7)
+        VStack(spacing: 0) {
+            hlHero
+                .padding(.horizontal, 18)
+                .padding(.bottom, 7)
+            hlMiniGrid
+                .padding(.horizontal, 18)
+                .padding(.bottom, 7)
 
-        if let s = vm.hl, s.halted {
-            haltBanner(s.halt_reason.isEmpty ? "HL risk halt" : s.halt_reason)
+            if let s = vm.hl, s.halted {
+                haltBanner(s.halt_reason.isEmpty ? "HL risk halt" : s.halt_reason)
+                    .padding(.horizontal, 18)
+                    .padding(.top, 7)
+            } else if let s = vm.hl, !s.automation.running, !s.positions.isEmpty {
+                HStack(spacing: 7) {
+                    Image(systemName: "shield.lefthalf.filled").font(.system(size: 10.5))
+                    Text("Loop off — open position still protected by exchange SL/TP")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(Palette.warn)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Palette.warn.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
                 .padding(.horizontal, 18)
                 .padding(.top, 7)
-        } else if let s = vm.hl, !s.automation.running, !s.positions.isEmpty {
-            HStack(spacing: 7) {
-                Image(systemName: "shield.lefthalf.filled").font(.system(size: 10.5))
-                Text("Loop off — open position still protected by exchange SL/TP")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .lineLimit(1)
             }
-            .foregroundStyle(Palette.warn)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Palette.warn.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
-            .padding(.horizontal, 18)
-            .padding(.top, 7)
-        }
 
-        if !vm.lastActionNote.isEmpty || !vm.hlWarning.isEmpty {
-            Text(!vm.hlWarning.isEmpty ? vm.hlWarning : vm.lastActionNote)
-                .font(.system(size: 10, weight: .medium))
-                .foregroundStyle(!vm.hlWarning.isEmpty ? Palette.warn : theme.accent)
-                .lineLimit(2)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            if !vm.lastActionNote.isEmpty || !vm.hlWarning.isEmpty {
+                Text(!vm.hlWarning.isEmpty ? vm.hlWarning : vm.lastActionNote)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(!vm.hlWarning.isEmpty ? Palette.warn : theme.accent)
+                    .lineLimit(2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 18)
+                    .padding(.top, 5)
+            }
+
+            hlTabBar
                 .padding(.horizontal, 18)
-                .padding(.top, 5)
+                .padding(.top, 7)
+            hlTabContent
+                .padding(.horizontal, 18)
+                .padding(.top, 7)
+                .padding(.bottom, 10)
         }
-
-        hlTabBar
-            .padding(.horizontal, 18)
-            .padding(.top, 7)
-        hlTabContent
-            .padding(.horizontal, 18)
-            .padding(.top, 7)
-            .padding(.bottom, 10)
     }
 
     private var hlHero: some View {
@@ -2777,13 +2965,12 @@ struct AutoTraderWidgetView: View {
             HStack {
                 MicroLabel("MOCK ACCOUNT EQUITY · TESTNET", color: theme.accent.opacity(0.95))
                 Spacer()
-                Text("NO REAL MONEY")
-                    .font(.system(size: 8, weight: .heavy))
-                    .tracking(0.5)
-                    .foregroundStyle(Color(red: 0.01, green: 0.13, blue: 0.08))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2.5)
-                    .background(theme.accent, in: Capsule())
+                Image(systemName: "flask.fill")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(theme.accent)
+                    .frame(width: 20, height: 20)
+                    .background(theme.accent.opacity(0.14), in: Circle())
+                    .help("Mock USDC — Hyperliquid testnet ($0 real money)")
             }
 
             HStack(alignment: .center, spacing: 10) {
@@ -3725,20 +3912,241 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     }
 }
 
+// MARK: - Brand icons & menu bar surface
+
+final class BrandIconStore {
+    static let shared = BrandIconStore()
+    private let cache = NSCache<NSString, NSImage>()
+
+    func image(forKey key: String) -> NSImage? {
+        if let img = cache.object(forKey: key as NSString) { return img }
+        let p = URL(fileURLWithPath: projectRoot).appendingPathComponent("assets/brand/\(key).png").path
+        guard let img = NSImage(contentsOfFile: p) else { return nil }
+        cache.setObject(img, forKey: key as NSString)
+        return img
+    }
+}
+
+struct BrandIcon: View {
+    let name: String
+    var size: CGFloat = 20
+
+    var body: some View {
+        Group {
+            if let img = BrandIconStore.shared.image(forKey: name) {
+                Image(nsImage: img)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+            } else {
+                RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+                    .fill(Color.white.opacity(0.14))
+                    .overlay(
+                        Text(String(name.prefix(1)).uppercased())
+                            .font(.system(size: size * 0.5, weight: .heavy))
+                            .foregroundStyle(Color.white)
+                    )
+            }
+        }
+        .frame(width: size, height: size)
+        .clipShape(RoundedRectangle(cornerRadius: size * 0.22, style: .continuous))
+    }
+}
+
+final class StatusClickView: NSView {
+    var onLeft: (() -> Void)?
+    var onRight: (() -> Void)?
+
+    override func mouseDown(with event: NSEvent) { onLeft?() }
+    override func rightMouseDown(with event: NSEvent) { onRight?() }
+}
+
+@MainActor
+final class MenuBarController: NSObject {
+    static let shared = MenuBarController()
+
+    private var statusItem: NSStatusItem?
+    private var popover: NSPopover?
+    private(set) weak var mainWindow: NSWindow?
+    var openWindowAction: (() -> Void)?
+    private var didSetup = false
+
+    private var savedSurface: String {
+        if let s = UserDefaults.standard.string(forKey: "widget_surface_mode_v1") {
+            return s == "window" ? "window" : "menubar"
+        }
+        if let idx = CommandLine.arguments.firstIndex(of: "-surface"), idx + 1 < CommandLine.arguments.count {
+            return CommandLine.arguments[idx + 1] == "window" ? "window" : "menubar"
+        }
+        return "menubar"
+    }
+
+    func setup() {
+        guard !didSetup else { return }
+        didSetup = true
+        NSApp.setActivationPolicy(.accessory)
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let btn = item.button {
+            if let img = BrandIconStore.shared.image(forKey: "menubar_template") {
+                img.isTemplate = true
+                img.size = NSSize(width: 18, height: 18)
+                btn.image = img
+            } else if let sym = NSImage(systemSymbolName: "chart.line.uptrend.xyaxis", accessibilityDescription: "AutoTrader") {
+                sym.isTemplate = true
+                btn.image = sym
+            }
+            let cv = StatusClickView(frame: btn.bounds)
+            cv.autoresizingMask = [.width, .height]
+            cv.toolTip = "AutoTrader — Polymarket & Hyperliquid"
+            cv.onLeft = { [weak self] in self?.togglePopover() }
+            cv.onRight = { [weak self] in self?.showStatusMenu() }
+            btn.addSubview(cv)
+        }
+        statusItem = item
+
+        let pop = NSPopover()
+        pop.behavior = .transient
+        pop.appearance = NSAppearance(named: .darkAqua)
+        pop.animates = true
+        pop.contentViewController = NSHostingController(rootView: AutoTraderWidgetView(inPopover: true))
+        popover = pop
+    }
+
+    func registerMainWindow(_ win: NSWindow) {
+        setup()
+        if popover?.contentViewController?.view.window === win { return }
+        if win.title == "AutoTrader Settings" { return }
+        mainWindow = win
+        if savedSurface != "window" {
+            DispatchQueue.main.async { [weak self, weak win] in
+                guard let self, let win else { return }
+                if self.savedSurface != "window" { win.orderOut(nil) }
+            }
+        }
+    }
+
+    func applySurfaceMode(_ mode: String) {
+        setup()
+        if mode == "window" {
+            popover?.close()
+            openMainWindow()
+        } else {
+            popover?.close()
+            mainWindow?.orderOut(nil)
+        }
+    }
+
+    private func openMainWindow() {
+        if let mw = mainWindow, NSApp.windows.contains(where: { $0 === mw }) {
+            mw.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+        } else if let action = openWindowAction {
+            action()
+            NSApp.activate(ignoringOtherApps: true)
+        }
+    }
+
+    func closePopover() {
+        popover?.close()
+    }
+
+    func togglePopover() {
+        setup()
+        guard let pop = popover, let btn = statusItem?.button else { return }
+        if pop.isShown {
+            pop.close()
+        } else {
+            if savedSurface != "window" { mainWindow?.orderOut(nil) }
+            NSApp.activate(ignoringOtherApps: true)
+            pop.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
+            pop.contentViewController?.view.window?.makeKey()
+        }
+    }
+
+    func showStatusMenu() {
+        setup()
+        let menu = NSMenu()
+        let surfaceItem = NSMenuItem(
+            title: savedSurface == "menubar" ? "Switch to Floating Window" : "Switch to Menu Bar",
+            action: #selector(menuToggleSurface),
+            keyEquivalent: ""
+        )
+        surfaceItem.target = self
+        menu.addItem(surfaceItem)
+
+        let pmItem = NSMenuItem(title: "Open Polymarket", action: #selector(menuOpenPM), keyEquivalent: "")
+        pmItem.target = self
+        menu.addItem(pmItem)
+        let hlItem = NSMenuItem(title: "Open Hyperliquid", action: #selector(menuOpenHL), keyEquivalent: "")
+        hlItem.target = self
+        menu.addItem(hlItem)
+
+        menu.addItem(NSMenuItem.separator())
+        let settingsItem = NSMenuItem(title: "Settings…", action: #selector(menuOpenSettings), keyEquivalent: "")
+        settingsItem.target = self
+        menu.addItem(settingsItem)
+
+        menu.addItem(NSMenuItem.separator())
+        let quitItem = NSMenuItem(title: "Quit Widget (bots keep running)", action: #selector(menuQuit), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        let anchor = statusItem?.button?.subviews.first ?? statusItem?.button
+        if let anchor {
+            NSApp.activate(ignoringOtherApps: true)
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchor.bounds.maxY + 4), in: anchor)
+        }
+    }
+
+    @objc private func menuToggleSurface() {
+        let next = savedSurface == "window" ? "menubar" : "window"
+        WidgetViewModel.shared.surface = next
+        applySurfaceMode(next)
+    }
+
+    @objc private func menuOpenPM() {
+        WidgetViewModel.shared.setMode(.polymarket)
+        openPopoverForced()
+    }
+
+    @objc private func menuOpenHL() {
+        WidgetViewModel.shared.setMode(.hyperliquid)
+        WidgetViewModel.shared.perpVenue = "hl"
+        openPopoverForced()
+    }
+
+    private func openPopoverForced() {
+        guard let pop = popover, let btn = statusItem?.button else { return }
+        if pop.isShown { pop.close() }
+        if savedSurface != "window" { mainWindow?.orderOut(nil) }
+        NSApp.activate(ignoringOtherApps: true)
+        pop.show(relativeTo: btn.bounds, of: btn, preferredEdge: .minY)
+    }
+
+    @objc private func menuOpenSettings() {
+        SettingsWindowController.shared.show()
+    }
+
+    @objc private func menuQuit() {
+        NSApplication.shared.terminate(nil)
+    }
+}
+
 // MARK: - App entry
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        Task { @MainActor in MenuBarController.shared.setup() }
     }
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { true }
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 }
 
 @main
 struct AutoTraderWidgetApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     var body: some Scene {
-        WindowGroup {
+        WindowGroup(id: "main") {
             AutoTraderWidgetView()
         }
         .windowStyle(.hiddenTitleBar)
