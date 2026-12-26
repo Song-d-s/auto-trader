@@ -120,6 +120,10 @@ def main(argv=None):
     p_au.add_argument("action", choices=["status", "start", "stop", "install"])
     sub.add_parser("hl-status-json")
     sub.add_parser("key-status")
+    p_ks = sub.add_parser("key-set")
+    p_ks.add_argument("key")
+    p_kd = sub.add_parser("key-delete")
+    p_kd.add_argument("key")
     p_vpl = sub.add_parser("venue-paper-loop")
     p_vpl.add_argument("--once", action="store_true")
     p_vs = sub.add_parser("venue-paper-status")
@@ -156,6 +160,26 @@ def main(argv=None):
     if args.cmd == "key-status":
         from .keychain import key_status_json
         print(key_status_json())
+        return 0
+
+    if args.cmd == "key-set":
+        import json as _j
+        from .keychain import set_secret
+        try:
+            set_secret(args.key, sys.stdin.read())
+            print(_j.dumps({"ok": True}))
+        except (ValueError, RuntimeError) as exc:
+            print(_j.dumps({"ok": False, "error": str(exc)}))
+        return 0
+
+    if args.cmd == "key-delete":
+        import json as _j
+        from .keychain import delete_secret
+        try:
+            removed = delete_secret(args.key)
+            print(_j.dumps({"ok": True, "removed": removed}))
+        except ValueError as exc:
+            print(_j.dumps({"ok": False, "removed": False, "error": str(exc)}))
         return 0
 
     if args.cmd == "venue-paper-loop":

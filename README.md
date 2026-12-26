@@ -47,7 +47,7 @@ Captured directly from the live macOS menu bar popover (`406×476` compact, `406
 - **Hover-stable kill switch on the LIVE / PAPER pill** — leading indicator slot is fixed-size so dot → power icon on hover never shifts layout. Click once to arm a red `STOP?` (auto-disarms after 4s); click again to confirm. Flattens only its own scope: HL testnet positions, Polymarket open bids, or just the active DEX's paper positions.
 - **Polymarket `external_sharp_fair` strategy** — fades crowd/brand bias using external bookmaker 1X2 odds from keyless `football-data.co.uk` CSVs (cached 6h, hard-blocked if older than 24h). De-vigs each leg to the *more conservative* of bookmaker-average and Bet365 no-vig fair. Posts maker GTD bids only when `sharp_fair - limit_price >= external_min_edge` (2¢) inside a price band, pulls stale bids with hysteresis (`external_cancel_min_edge`, 1¢) to avoid churn, sizes ~$1 dog tickets within Polymarket minimum-share constraints, and exits via maker take-profit sells on convergence or overpricing before kickoff.
 - **Polymarket Option A session-key custody** — CLOB-scoped **session key** for a Deposit Wallet (no withdrawal permissions, revocable on-chain anytime). Master EOA private keys are never stored in `.env`/config, never accepted by the widget, and only entered via hidden terminal `getpass` prompts for one-time owner actions.
-- **macOS Keychain Settings (gear icon)** — grouped masked `SecureField` inputs write secrets straight to **macOS Keychain** (`com.autotrader.keys`) via stdin (never CLI arguments), with ACLs scoped via `-T` rather than unrestricted `-A`, and verify after write. Precedence: process env → Keychain → `.env`. Master EOA keys are never accepted.
+- **macOS Keychain Settings (gear icon)** — grouped masked `SecureField` inputs store secrets in **macOS Keychain** (`com.autotrader.keys`) via native `Security.framework` (`SecItem*`) APIs, passing values to Python over stdin (never CLI arguments) and verifying after write. Items get macOS's **default creator-only ACL** (never `-T /usr/bin/security` or `-A`), `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` (requires unlocked login session, never iCloud-synced), and non-interactive reads so background loops never block on modal prompts. Because `/usr/bin/security` is not trusted on the ACL, external processes running `security find-generic-password -w` trigger macOS confirmation instead of silently dumping keys; legacy items previously written with `-T /usr/bin/security` are replaced with a clean ACL on overwrite (`key-set`). Note the local boundary: the owning Python interpreter binary is the ACL's trusted app so unattended loops can read without prompts, meaning other scripts run by that same interpreter share that local trust. Precedence: process env → Keychain → `.env`. Master EOA keys are never accepted.
 - **Post-timeout CLOB order reconciliation** — live loop ticks run under a wall-clock budget (`live_tick_timeout_sec`, default 180s). If a tick times out after an order may have been accepted by the exchange, the loop reconnects its HTTP client and fresh DB connection, fetches exchange open orders, and runs `reconcile_open_orders` so untracked buys/sells are re-adopted into maintenance/cancel logic and falsely marked `CANCELED` rows restored — fail-closed if reconnect/reconcile fails.
 - **Per-pair Hyperliquid testnet mandates** — independent signal (`donchian`, `ema_cross`, `rsi_mr`, `bollinger_mr`, `macd_cross`, `vol_breakout`, `ema_state`), timeframe, leverage, isolated margin, and stop distance per coin.
 - **Locked maker TP + exchange SL** — native reduce-only `Stop Market` SL and `Take Profit Limit` TP (`triggerPx == limitPx`) on Hyperliquid testnet, re-protected if a leg goes missing; bracket percentages measured from entry price, never mark.
@@ -137,8 +137,10 @@ PYTHONPATH=src .venv/bin/python -m autotrader venue-paper-loop --once     # sing
 PYTHONPATH=src .venv/bin/python -m autotrader venue-paper-status          # JSON snapshot for all venues
 PYTHONPATH=src .venv/bin/python -m autotrader venue-paper-action dydx toggle-off   # flatten & pause dYdX paper sleeve
 
-# Keychain / Settings status (never prints secrets)
+# Keychain / Settings (never prints secrets; key-set reads the secret from stdin, never argv)
 PYTHONPATH=src .venv/bin/python -m autotrader key-status
+pbpaste | PYTHONPATH=src .venv/bin/python -m autotrader key-set ASTER_API_KEY
+PYTHONPATH=src .venv/bin/python -m autotrader key-delete ASTER_API_KEY
 
 # Polymarket paper loop (no real money)
 ./run_paper.sh
@@ -180,13 +182,13 @@ Widget `UserDefaults` keys (domain `com.autotrader.widget`): `widget_mode_v1` (`
 ```
 src/autotrader/            Core engine: live_pm, live_hl_testnet, hl_portfolio, risk, polymarket client,
                            pm_external (sharp-fair odds), backtest_hl, hl_shadow_lab, hl_status (snapshot builder),
-                           storage (SQLite), keychain (macOS security CLI wrapper), venue_paper (multi-DEX paper engine)
+                           storage (SQLite), keychain (native Security.framework Keychain storage), venue_paper (multi-DEX paper engine)
 src/autotrader/venues/     Read-only VenueAdapter SDK + dYdX v4, Aster (fapi v3), Lighter, Hyperliquid adapters
 native-widget/             SwiftUI widget source (AutoTraderWidget.swift)
 assets/brand/              Brand logo PNGs used by the widget header, venue menu, and menu bar status icon
 docs/                      Adapter SDK guide (ADDING_A_DEX.md) and widget screenshots
 scripts/                   build_widget.sh and quant/backtest research scripts
-tests/                     Offline unit tests (105 tests: signals, external sharp-fair odds, brackets, risk guards,
+tests/                     Offline unit tests (109 tests: signals, external sharp-fair odds, brackets, risk guards,
                            reconciliation, Keychain, adapters, paper engine)
 Setup.command              Double-clickable macOS installer + widget builder
 llms.txt                   Machine-readable project summary for LLM tools and AI crawlers

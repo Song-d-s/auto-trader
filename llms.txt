@@ -8,7 +8,7 @@ Key facts:
 - Polymarket strategy `external_sharp_fair`: de-vigs keyless `football-data.co.uk` bookmaker 1X2 odds (conservative of average vs Bet365 fair), posts maker GTD bids on edge ≥ 2¢ (cancels below 1¢ hysteresis), exits via pre-kickoff maker take-profit on convergence or overpricing. Tick timeouts reconnect and reconcile exchange open orders (`reconcile_open_orders`) to avoid untracked server-accepted orders.
 - Hyperliquid: real orders target TESTNET only (`assert_testnet_url` blocks mainnet). Features per-pair strategy mandates, native reduce-only SL + locked maker TP, Taste & Scale pyramiding, and parallel shadow sleeves. Mainnet API is used read-only for market data.
 - Multi-DEX (dYdX v4, Aster, Lighter): strictly paper-only (`assert_paper_only` raises `PermissionError` on non-paper modes). Read-only `VenueAdapter` public prices with simulated local fills, fees, slippage, and per-venue independent mock equity.
-- Security: secrets stored in macOS Keychain (`com.autotrader.keys`) via stdin with `-T` ACL scoping. `.env`, `config.json`, and `data/` are gitignored.
+- Security: secrets stored in macOS Keychain (`com.autotrader.keys`) via native Security.framework APIs with default creator-only ACLs (never `-T /usr/bin/security` or `-A`), `WhenUnlockedThisDeviceOnly` protection, and stdin-only writes (`key-set` never puts secrets in argv). `.env`, `config.json`, and `data/` are gitignored.
 
 ## Docs
 - [README](README.md): full setup, CLI commands, config reference, screenshots, and risk disclaimer

@@ -3627,30 +3627,59 @@ let keyFieldSpecs: [KeyFieldSpec] = [
 ]
 
 enum KeychainBridge {
-    private static func runSecurity(_ args: [String], stdin: String? = nil) -> (Bool, String) {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        p.arguments = args
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = pipe
+    private struct KeyOpResult: Decodable {
+        let ok: Bool
+        let removed: Bool?
+        let error: String?
+    }
+
+    private static func runKeychainCommand(_ args: [String], stdin: String? = nil) -> KeyOpResult? {
+        backendSerialLock.lock()
+        defer { backendSerialLock.unlock() }
+
+        let proc = Process()
+        let py = URL(fileURLWithPath: projectRoot).appendingPathComponent(".venv/bin/python").path
+        proc.executableURL = URL(fileURLWithPath: py)
+        proc.arguments = ["-m", "autotrader"] + args
+        proc.currentDirectoryURL = URL(fileURLWithPath: projectRoot)
+        var env = ProcessInfo.processInfo.environment
+        env["PYTHONPATH"] = projectRoot + "/src"
+        proc.environment = env
+
+        let outPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = FileHandle.nullDevice
         let inputPipe = stdin != nil ? Pipe() : nil
-        if let inputPipe { p.standardInput = inputPipe }
+        if let inputPipe { proc.standardInput = inputPipe }
+
         do {
-            try p.run()
-            if let inputPipe, let stdin {
-                if let data = stdin.data(using: .utf8) {
-                    try? inputPipe.fileHandleForWriting.write(contentsOf: data)
-                }
-                try? inputPipe.fileHandleForWriting.close()
-            }
-            let data = pipe.fileHandleForReading.readDataToEndOfFile()
-            p.waitUntilExit()
-            let text = String(data: data, encoding: .utf8) ?? ""
-            return (p.terminationStatus == 0, text.trimmingCharacters(in: .whitespacesAndNewlines))
+            try proc.run()
         } catch {
-            return (false, error.localizedDescription)
+            return nil
         }
+        outPipe.fileHandleForWriting.closeFile()
+        if let inputPipe {
+            if let data = stdin?.data(using: .utf8) {
+                try? inputPipe.fileHandleForWriting.write(contentsOf: data)
+            }
+            try? inputPipe.fileHandleForWriting.close()
+        }
+
+        let done = DispatchSemaphore(value: 0)
+        nonisolated(unsafe) var outData = Data()
+        Thread.detachNewThread {
+            outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+            done.signal()
+        }
+        if done.wait(timeout: .now() + 15) == .timedOut {
+            proc.terminate()
+            usleep(300_000)
+            if proc.isRunning { kill(proc.processIdentifier, SIGKILL) }
+            outPipe.fileHandleForReading.closeFile()
+            return nil
+        }
+        proc.waitUntilExit()
+        return try? JSONDecoder().decode(KeyOpResult.self, from: outData)
     }
 
     static func save(key: String, value: String) async -> (Bool, String) {
@@ -3660,18 +3689,15 @@ enum KeychainBridge {
         }
         return await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
-                _ = runSecurity(["delete-generic-password", "-s", "com.autotrader.keys", "-a", key])
-                let (ok, msg) = runSecurity(
-                    ["add-generic-password", "-s", "com.autotrader.keys", "-a", key, "-T", "/usr/bin/security", "-w"],
-                    stdin: "\(trimmed)\n\(trimmed)\n"
-                )
-                guard ok else {
-                    cont.resume(returning: (false, "Keychain write failed: \(msg.prefix(80))"))
+                guard let res = runKeychainCommand(["key-set", key], stdin: trimmed + "\n") else {
+                    cont.resume(returning: (false, "Keychain write failed or timed out"))
                     return
                 }
-                let (readOk, readBack) = runSecurity(["find-generic-password", "-s", "com.autotrader.keys", "-a", key, "-w"])
-                let verified = readOk && readBack == trimmed
-                cont.resume(returning: (verified, verified ? "Saved to macOS Keychain" : "Keychain write verification failed"))
+                if res.ok {
+                    cont.resume(returning: (true, "Saved to macOS Keychain"))
+                } else {
+                    cont.resume(returning: (false, "Keychain write failed: \((res.error ?? "write failed").prefix(120))"))
+                }
             }
         }
     }
@@ -3679,8 +3705,8 @@ enum KeychainBridge {
     static func delete(key: String) async -> Bool {
         await withCheckedContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
-                let (ok, _) = runSecurity(["delete-generic-password", "-s", "com.autotrader.keys", "-a", key])
-                cont.resume(returning: ok)
+                let res = runKeychainCommand(["key-delete", key])
+                cont.resume(returning: res?.ok == true && res?.removed == true)
             }
         }
     }

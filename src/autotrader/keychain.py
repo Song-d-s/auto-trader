@@ -1,11 +1,17 @@
 """macOS Keychain storage for trading keys (service com.autotrader.keys).
 
 Secrets are never printed, placed in process argv, or returned by CLI status
-commands. Both reads and writes use `/usr/bin/security`; items are created with
-`-T /usr/bin/security` (no `-A`) so only Apple's security tool — invoked as a
-subprocess by both Python and the SwiftUI widget — is on the item's ACL, and any
-prior unrestricted ACL is replaced via delete + re-create on overwrite.
+commands. Reads, writes, updates and deletes call native Security.framework
+(`SecItem*`) APIs in-process instead of shelling out to `/usr/bin/security`.
+New items get macOS's default creator-only ACL (never `-T /usr/bin/security` or
+`-A`), so the generic `security` CLI is not silently trusted to dump secrets.
+Items use `WhenUnlockedThisDeviceOnly` (unlocked session required, no iCloud
+sync), reads are non-interactive (`kSecUseAuthenticationUIFail`) so background
+loops never hang on modal prompts, and overwrites delete + re-create items to
+strip any legacy ACL. Only legacy-item cleanup falls back to `security
+delete-generic-password` (deletion only, never secret retrieval, never in argv).
 """
+import ctypes
 import functools
 import json
 import os
@@ -16,6 +22,12 @@ import sys
 SERVICE = "com.autotrader.keys"
 SECURITY_BIN = "/usr/bin/security"
 _KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{2,60}$")
+
+_ERR_SEC_DUPLICATE_ITEM = -25299
+_ERR_SEC_ITEM_NOT_FOUND = -25300
+_CF_UTF8 = 0x08000100
+
+_NATIVE = None
 
 KEY_SPECS = {
     "PM_SESSION_PRIVATE_KEY": {
@@ -78,7 +90,154 @@ KEY_SPECS = {
 
 
 def is_available():
-    return sys.platform == "darwin" and os.path.exists(SECURITY_BIN)
+    return sys.platform == "darwin" and os.path.exists(SECURITY_BIN) and _native() is not None
+
+
+def _native():
+    global _NATIVE
+    if _NATIVE is not None:
+        return _NATIVE or None
+    if sys.platform != "darwin":
+        _NATIVE = False
+        return None
+    try:
+        sec = ctypes.CDLL("/System/Library/Frameworks/Security.framework/Security")
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        vp = ctypes.c_void_p
+
+        def sym(lib, name):
+            return vp.in_dll(lib, name).value
+
+        cf.CFStringCreateWithCString.argtypes = [vp, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFStringCreateWithCString.restype = vp
+        cf.CFDataCreate.argtypes = [vp, vp, ctypes.c_long]
+        cf.CFDataCreate.restype = vp
+        cf.CFDataGetBytePtr.argtypes = [vp]
+        cf.CFDataGetBytePtr.restype = vp
+        cf.CFDataGetLength.argtypes = [vp]
+        cf.CFDataGetLength.restype = ctypes.c_long
+        cf.CFDictionaryCreate.argtypes = [vp, vp, vp, ctypes.c_long, vp, vp]
+        cf.CFDictionaryCreate.restype = vp
+        cf.CFRelease.argtypes = [vp]
+        cf.CFRelease.restype = None
+
+        for fn, args in [
+            ("SecItemAdd", [vp, vp]),
+            ("SecItemCopyMatching", [vp, vp]),
+            ("SecItemDelete", [vp]),
+        ]:
+            getattr(sec, fn).argtypes = args
+            getattr(sec, fn).restype = ctypes.c_int32
+
+        keys_cb = vp.in_dll(cf, "kCFTypeDictionaryKeyCallBacks").value
+        vals_cb = vp.in_dll(cf, "kCFTypeDictionaryValueCallBacks").value
+        consts = {
+            name: sym(sec, name)
+            for name in (
+                "kSecClass", "kSecClassGenericPassword", "kSecAttrService",
+                "kSecAttrAccount", "kSecValueData", "kSecReturnData",
+                "kSecMatchLimit", "kSecMatchLimitOne", "kSecAttrAccessible",
+                "kSecAttrAccessibleWhenUnlockedThisDeviceOnly",
+                "kSecUseAuthenticationUI", "kSecUseAuthenticationUIFail",
+                "kSecAttrLabel", "kSecAttrSynchronizable",
+            )
+        }
+        _NATIVE = (sec, cf, consts, sym(cf, "kCFBooleanTrue"), sym(cf, "kCFBooleanFalse"), keys_cb, vals_cb)
+    except Exception:
+        _NATIVE = False
+        return None
+    return _NATIVE
+
+
+def _cf_string(cf, s):
+    return cf.CFStringCreateWithCString(None, s.encode("utf-8"), _CF_UTF8)
+
+
+def _cf_dict(cf, d, keys_cb, vals_cb):
+    n = len(d)
+    keys = (ctypes.c_void_p * n)()
+    vals = (ctypes.c_void_p * n)()
+    for i, (k, v) in enumerate(d.items()):
+        keys[i], vals[i] = k, v
+    return cf.CFDictionaryCreate(None, keys, vals, n, keys_cb, vals_cb)
+
+
+def _base_query(k, service, key):
+    return {
+        k["kSecClass"]: k["kSecClassGenericPassword"],
+        k["kSecAttrService"]: _cf_string_cached(service),
+        k["kSecAttrAccount"]: _cf_string_cached(key),
+    }
+
+
+@functools.lru_cache(maxsize=256)
+def _cf_string_cached(s):
+    return _cf_string(_native()[1], s)
+
+
+def _native_add(service, key, value):
+    sec, cf, k, _, kfalse, keys_cb, vals_cb = _native()
+    q = _base_query(k, service, key)
+    q[k["kSecAttrLabel"]] = _cf_string_cached(f"AutoTrader ({key})")
+    data = value.encode("utf-8")
+    buf = ctypes.create_string_buffer(data, len(data))
+    cdata = cf.CFDataCreate(None, buf, len(data))
+    q[k["kSecValueData"]] = cdata
+    q[k["kSecAttrAccessible"]] = k["kSecAttrAccessibleWhenUnlockedThisDeviceOnly"]
+    q[k["kSecAttrSynchronizable"]] = kfalse
+    cd = _cf_dict(cf, q, keys_cb, vals_cb)
+    try:
+        return sec.SecItemAdd(cd, None)
+    finally:
+        cf.CFRelease(cd)
+        cf.CFRelease(cdata)
+
+
+def _native_get(service, key):
+    sec, cf, k, ktrue, _, keys_cb, vals_cb = _native()
+    q = _base_query(k, service, key)
+    q[k["kSecReturnData"]] = ktrue
+    q[k["kSecMatchLimit"]] = k["kSecMatchLimitOne"]
+    q[k["kSecUseAuthenticationUI"]] = k["kSecUseAuthenticationUIFail"]
+    cd = _cf_dict(cf, q, keys_cb, vals_cb)
+    out = ctypes.c_void_p()
+    try:
+        st = sec.SecItemCopyMatching(cd, ctypes.byref(out))
+    finally:
+        cf.CFRelease(cd)
+    if st != 0 or not out.value:
+        return st, None
+    try:
+        n = cf.CFDataGetLength(out)
+        raw = ctypes.string_at(cf.CFDataGetBytePtr(out), n)
+    finally:
+        cf.CFRelease(out)
+    try:
+        return 0, raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return st, None
+
+
+def _native_delete(service, key):
+    sec, cf, k, _, _, keys_cb, vals_cb = _native()
+    cd = _cf_dict(cf, _base_query(k, service, key), keys_cb, vals_cb)
+    try:
+        return sec.SecItemDelete(cd)
+    finally:
+        cf.CFRelease(cd)
+
+
+def _legacy_cli_delete(key):
+    # Deletion-only fallback for pre-existing items owned by `security`; never
+    # passes -w, never reads secrets, never places secret values in argv.
+    try:
+        p = subprocess.run(
+            [SECURITY_BIN, "delete-generic-password", "-s", SERVICE, "-a", key],
+            capture_output=True, text=True, timeout=10,
+        )
+    except Exception:
+        return False
+    return p.returncode == 0
 
 
 def _validate_key(key):
@@ -92,15 +251,11 @@ def get_secret(key):
     if not is_available():
         return None
     try:
-        p = subprocess.run(
-            [SECURITY_BIN, "find-generic-password", "-s", SERVICE, "-a", key, "-w"],
-            capture_output=True, text=True, timeout=5,
-        )
+        st, val = _native_get(SERVICE, key)
     except Exception:
         return None
-    if p.returncode != 0:
+    if st != 0:
         return None
-    val = p.stdout.rstrip("\r\n")
     return val or None
 
 
@@ -111,18 +266,19 @@ def set_secret(key, value):
         raise ValueError("Value must be non-empty single-line text")
     if not is_available():
         raise RuntimeError("macOS Keychain is only available on macOS")
-    # Delete + create (instead of -U) strips any legacy `-A` ACL and lets bare
-    # `-w` read from stdin without re-prompts; never put the secret in argv.
-    subprocess.run(
-        [SECURITY_BIN, "delete-generic-password", "-s", SERVICE, "-a", key],
-        capture_output=True, text=True, timeout=10,
-    )
-    p = subprocess.run(
-        [SECURITY_BIN, "add-generic-password", "-s", SERVICE, "-a", key, "-T", SECURITY_BIN, "-w"],
-        input=f"{value}\n{value}\n", capture_output=True, text=True, timeout=10,
-    )
-    if p.returncode != 0:
-        raise RuntimeError("Keychain write failed: " + (p.stderr or p.stdout).strip()[:120])
+    # Delete + re-create strips any legacy `-T /usr/bin/security` or `-A` ACL.
+    get_secret.cache_clear()
+    st_del = _native_delete(SERVICE, key)
+    if st_del not in (0, _ERR_SEC_ITEM_NOT_FOUND):
+        _legacy_cli_delete(key)
+    st = _native_add(SERVICE, key, value)
+    if st == _ERR_SEC_DUPLICATE_ITEM:
+        _native_delete(SERVICE, key)
+        _legacy_cli_delete(key)
+        st = _native_add(SERVICE, key, value)
+    if st != 0:
+        get_secret.cache_clear()
+        raise RuntimeError(f"Keychain write failed (OSStatus {st})")
     get_secret.cache_clear()
     if get_secret(key) != value:
         raise RuntimeError("Keychain write verification failed")
@@ -133,11 +289,12 @@ def delete_secret(key):
     get_secret.cache_clear()
     if not is_available():
         return False
-    p = subprocess.run(
-        [SECURITY_BIN, "delete-generic-password", "-s", SERVICE, "-a", key],
-        capture_output=True, text=True, timeout=10,
-    )
-    return p.returncode == 0
+    st = _native_delete(SERVICE, key)
+    if st == 0:
+        return True
+    if st != _ERR_SEC_ITEM_NOT_FOUND:
+        return _legacy_cli_delete(key)
+    return False
 
 
 def key_status_json():
