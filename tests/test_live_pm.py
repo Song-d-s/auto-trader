@@ -627,3 +627,47 @@ class TestLiveStallSafeguards(unittest.TestCase):
         self.assertEqual(books["a"]["best_bid"], 0.11)
         for c in fake_http_bytes.call_args_list:
             self.assertEqual(c.kwargs, {"timeout": 5, "retries": 0})
+
+    def test_reconcile_open_orders_tracks_untracked_buy_and_sell(self):
+        from datetime import datetime, timezone
+        from autotrader.live_pm import reconcile_open_orders
+        conn = self._mem_conn()
+        conn.execute(
+            "INSERT INTO live_orders (order_id, placed_at, league, match_key, market_id, token_id, question, price, shares, size_matched, stake, model_prob, status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("buy-filled-1", "2026-12-25T10:00:00Z", "epl", "m1", "mkt1", "tok1", "Q1?", 0.2, 5, 5, 1.0, 0.25, "FILLED"),
+        )
+        conn.commit()
+        sess_open = {
+            "orphan-buy": {"id": "orphan-buy", "side": "BUY", "asset_id": "tok2", "condition_id": "c2", "market": "mkt2",
+                           "price": 0.11, "original_size": 10, "size_matched": 0,
+                           "created_at": datetime(2026, 12, 25, 16, 5, tzinfo=timezone.utc),
+                           "expires_at": datetime(2026, 12, 26, 4, 5, tzinfo=timezone.utc), "outcome": "Yes"},
+            "orphan-sell": {"id": "orphan-sell", "side": "SELL", "asset_id": "tok1", "condition_id": "c1", "market": "mkt1",
+                            "price": 0.25, "original_size": 5, "size_matched": 0,
+                            "created_at": datetime(2026, 12, 25, 16, 5, tzinfo=timezone.utc), "outcome": "Yes"},
+        }
+        added = reconcile_open_orders(conn, sess_open)
+        self.assertEqual(added, 2)
+        b = conn.execute("SELECT * FROM live_orders WHERE order_id='orphan-buy'").fetchone()
+        self.assertIsNotNone(b)
+        self.assertEqual((b["status"], b["shares"], b["price"], b["market_id"]), ("LIVE", 10.0, 0.11, "mkt2"))
+        self.assertEqual(b["expiration"], int(datetime(2026, 12, 26, 4, 5, tzinfo=timezone.utc).timestamp()))
+        s = conn.execute("SELECT * FROM live_sales WHERE order_id='orphan-sell'").fetchone()
+        self.assertIsNotNone(s)
+        self.assertEqual((s["status"], s["buy_row_id"], s["shares"]), ("LIVE", 1, 5.0))
+        # Idempotent + empty/failed fetch never deletes or cancels tracked rows
+        self.assertEqual(reconcile_open_orders(conn, sess_open), 0)
+        self.assertEqual(reconcile_open_orders(conn, {}), 0)
+        self.assertEqual(conn.execute("SELECT COUNT(*) FROM live_orders WHERE status='LIVE'").fetchone()[0], 1)
+
+    def test_reconcile_restores_falsely_canceled_open_row(self):
+        from autotrader.live_pm import reconcile_open_orders
+        conn = self._mem_conn()
+        conn.execute(
+            "INSERT INTO live_orders (order_id, placed_at, league, match_key, market_id, token_id, price, shares, size_matched, stake, model_prob, status) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("o1", "2026-12-25T10:00:00Z", "epl", "m1", "mkt1", "tok1", 0.11, 10, 0, 1.1, 0.15, "CANCELED"),
+        )
+        conn.commit()
+        reconcile_open_orders(conn, {"o1": {"id": "o1", "side": "BUY", "asset_id": "tok1", "price": 0.11, "original_size": 10, "size_matched": 0}})
+        self.assertEqual(conn.execute("SELECT status FROM live_orders WHERE order_id='o1'").fetchone()[0], "LIVE")
+        conn.close()

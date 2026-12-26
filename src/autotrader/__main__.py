@@ -424,11 +424,31 @@ def main(argv=None):
 
                 if use_alarm:
                     signal.signal(signal.SIGALRM, _on_tick_alarm)
+
+                def _fresh_db(old_conn):
+                    try:
+                        if old_conn.in_transaction:
+                            old_conn.rollback()
+                    except Exception:
+                        pass
+                    try:
+                        old_conn.close()
+                    except Exception:
+                        pass
+                    return storage.connect()
+
                 while True:
                     t_start = time.monotonic()
                     if use_alarm:
                         signal.setitimer(signal.ITIMER_REAL, tick_budget)
                     try:
+                        if conn.in_transaction:
+                            try:
+                                conn.rollback()
+                            except Exception:
+                                pass
+                        if client is None:
+                            client = get_session_client()
                         if stop_file_exists() or storage.is_halted(conn, "pm"):
                             maintain_live(conn, cfg, client)
                             print(f"[{time.strftime('%H:%M:%S')}] Stopped/halted — session orders canceled (if any).", flush=True)
@@ -453,27 +473,40 @@ def main(argv=None):
                         build_status_snapshot(conn, refresh_live=False)
                         storage.cleanup_signal_log(conn)
                     except _TickTimeout as e:
-                        print(f"[{time.strftime('%H:%M:%S')}] {e} — reconnecting client next tick", flush=True)
+                        if use_alarm:
+                            signal.setitimer(signal.ITIMER_REAL, 0)
+                        print(f"[{time.strftime('%H:%M:%S')}] {e} — reconnecting client and reconciling exchange open orders", flush=True)
+                        conn = _fresh_db(conn)
+                        old_client, client = client, None
+                        if old_client is not None:
+                            try:
+                                old_client.close()
+                            except Exception:
+                                pass
                         try:
-                            conn.rollback()
-                        except Exception:
-                            pass
-                        try:
-                            client.close()
-                        except Exception:
-                            pass
-                        try:
-                            client = get_session_client()
+                            new_client = get_session_client()
+                            client = new_client
+                            from .live_pm import reconcile_open_orders, _g as _ord_g
+                            from .polymarket.live_client import fetch_session_open_orders as _fetch_sess_open
+                            open_map = {str(_ord_g(o, "id")): o for o in _fetch_sess_open(new_client)}
+                            rec = reconcile_open_orders(conn, open_map)
+                            print(f"[{time.strftime('%H:%M:%S')}] post-timeout reconcile complete (new rows={rec}, session open={len(open_map)})", flush=True)
                         except Exception as ce:
-                            print(f"[{time.strftime('%H:%M:%S')}] client reconnect failed: {str(ce)[:120]}", flush=True)
+                            client = None
+                            print(f"[{time.strftime('%H:%M:%S')}] client reconnect/reconcile failed (will retry next tick, fail-closed): {str(ce)[:120]}", flush=True)
                     except Exception as e:
+                        try:
+                            conn = _fresh_db(conn)
+                        except Exception as ce:
+                            print(f"[{time.strftime('%H:%M:%S')}] db reconnect failed: {str(ce)[:120]}", flush=True)
                         print(f"[{time.strftime('%H:%M:%S')}] live loop error (fail-closed, retrying next tick): {str(e)[:160]}", flush=True)
                     finally:
                         if use_alarm:
                             signal.setitimer(signal.ITIMER_REAL, 0)
                     time.sleep(args.interval)
         finally:
-            client.close()
+            if client is not None:
+                client.close()
 
 
 if __name__ == "__main__":

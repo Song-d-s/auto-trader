@@ -522,6 +522,105 @@ def place_exit_sells(conn, pm_cfg, client, candidates, place=False, now_ts=None)
     return placed
 
 
+def _epoch_or_none(v):
+    from datetime import datetime
+
+    if v is None:
+        return None
+    if isinstance(v, datetime):
+        return int(v.timestamp())
+    try:
+        return int(float(v))
+    except (TypeError, ValueError):
+        dt = parse_iso(str(v))
+        return int(dt.timestamp()) if dt else None
+
+
+def reconcile_open_orders(conn, sess_open):
+    """Ensure every open order returned by CLOB is tracked in live_orders/live_sales.
+
+    Closes the gap where a timeout after server acceptance (or rollback of a live_sales
+    batch commit) leaves a live order on the exchange without a DB row, invisible to
+    maintenance/cancel logic. Never removes rows when given an empty/failed fetch.
+    """
+    from datetime import datetime
+
+    if not sess_open:
+        return 0
+    items = sess_open.values() if isinstance(sess_open, dict) else sess_open
+    added = 0
+    for o in items:
+        oid = str(_g(o, "id") or "")
+        if not oid:
+            continue
+        tid = str(_g(o, "asset_id") or _g(o, "token_id") or "")
+        cid = str(_g(o, "condition_id") or "")
+        price = float(_g(o, "price") or 0.0)
+        shares = float(_g(o, "original_size") or 0.0)
+        sm = float(_g(o, "size_matched") or 0.0)
+        exp_ts = _epoch_or_none(_g(o, "expires_at") or _g(o, "expiration"))
+        created = _g(o, "created_at")
+        placed_iso = created.isoformat() if isinstance(created, datetime) else (str(created) if created else utc_iso())
+        now_iso = utc_iso()
+
+        if _is_sell_order(o):
+            existing = conn.execute("SELECT id, status FROM live_sales WHERE order_id=?", (oid,)).fetchone()
+            if existing is None:
+                buy = conn.execute(
+                    "SELECT id, question, market_id, game_start FROM live_orders WHERE token_id=? AND size_matched > 0 ORDER BY id DESC LIMIT 1",
+                    (tid,),
+                ).fetchone()
+                conn.execute(
+                    """INSERT INTO live_sales
+                       (order_id, buy_row_id, placed_at, token_id, market_id, question, price, shares, size_matched, proceeds, status, expiration, game_start, last_sync_at, note)
+                       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (oid, int(buy["id"]) if buy else 0, placed_iso, tid,
+                     str(_g(o, "market") or (buy["market_id"] if buy else "")),
+                     (buy["question"] if buy else None), price, shares, sm, round(sm * price, 6),
+                     "LIVE", exp_ts, (buy["game_start"] if buy else None), now_iso, "RECONCILED_UNTRACKED"),
+                )
+                conn.commit()
+                added += 1
+                storage.log_signal(conn, "pm", None, "LIVE_RECONCILE", f"tracked untracked open SELL {oid} ({shares:g} @ {price:.3f})", tid)
+            elif existing["status"] not in ("LIVE", "FILLED"):
+                conn.execute(
+                    "UPDATE live_sales SET status='LIVE', size_matched=?, proceeds=?, last_sync_at=?, note='RECONCILED_UNTRACKED' WHERE id=?",
+                    (sm, round(sm * price, 6), now_iso, existing["id"]),
+                )
+                conn.commit()
+            continue
+
+        row = conn.execute("SELECT id, status FROM live_orders WHERE order_id=?", (oid,)).fetchone()
+        if row is None:
+            prev = conn.execute(
+                "SELECT league, match_key, event_id, market_id, question, outcome, game_start, model_prob FROM live_orders WHERE token_id=? ORDER BY id DESC LIMIT 1",
+                (tid,),
+            ).fetchone()
+            mkt_id = str(_g(o, "market") or (prev["market_id"] if prev else "") or cid or tid)
+            st = "FILLED" if shares > 0 and sm >= shares - 1e-9 else "LIVE"
+            conn.execute(
+                """INSERT INTO live_orders
+                   (order_id, placed_at, league, match_key, event_id, market_id, condition_id, token_id, question,
+                    outcome, price, shares, size_matched, stake, model_prob, expiration, status, game_start, last_sync_at, rules_note, note)
+                   VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (oid, placed_iso, prev["league"] if prev else "", prev["match_key"] if prev else (cid or tid),
+                 prev["event_id"] if prev else "", mkt_id, cid, tid,
+                 prev["question"] if prev else "reconciled open order", prev["outcome"] if prev else str(_g(o, "outcome") or ""),
+                 price, shares, sm, round(price * shares, 6), float(prev["model_prob"]) if prev and prev["model_prob"] is not None else price,
+                 exp_ts, st, prev["game_start"] if prev else None, now_iso, "", "RECONCILED_UNTRACKED"),
+            )
+            conn.commit()
+            added += 1
+            storage.log_signal(conn, "pm", None, "LIVE_RECONCILE", f"tracked untracked open BUY {oid} ({sm:g}/{shares:g} @ {price:.3f})", tid)
+        elif row["status"] not in ("LIVE", "FILLED", "SETTLED"):
+            conn.execute(
+                "UPDATE live_orders SET status='LIVE', size_matched=?, last_sync_at=? WHERE id=?",
+                (sm, now_iso, row["id"]),
+            )
+            conn.commit()
+    return added
+
+
 def maintain_live(conn, cfg, client):
     import fcntl
     from pathlib import Path
@@ -560,10 +659,29 @@ def _maintain_live_impl(conn, cfg, client):
         pass
 
     try:
+        reconcile_open_orders(conn, sess_open)
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        try:
+            storage.log_signal(conn, "pm", None, "LIVE_RECONCILE_ERR", str(e)[:160], "")
+        except Exception:
+            pass
+
+    try:
         manage_live_sales(conn, pm_cfg, client, sess_open=sess_open)
         cancel_stale_exit_sells(conn, pm_cfg, client, place=True)
     except Exception as e:
-        storage.log_signal(conn, "pm", None, "LIVE_SELL_SYNC_ERR", str(e)[:160], "")
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        try:
+            storage.log_signal(conn, "pm", None, "LIVE_SELL_SYNC_ERR", str(e)[:160], "")
+        except Exception:
+            pass
 
     rows = conn.execute("SELECT * FROM live_orders WHERE status IN ('LIVE','FILLED')").fetchall()
     market_cache = {}
