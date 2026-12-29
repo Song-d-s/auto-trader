@@ -142,23 +142,31 @@ class TestPyramidTasteScale(unittest.TestCase):
         from autotrader.hl_portfolio import pyramid_sl_after_add
         # init 10.0, R = 0.25 (250bp). Add1 at +0.6R (10.15), equal size -> avg ~10.075
         sl1 = pyramid_sl_after_add("BUY", 10.0, 0.25, 10.075, 9.75, 1)
-        self.assertGreater(sl1, 9.75)
-        self.assertAlmostEqual(sl1, 10.0 + 0.05 * 0.25, places=6)  # floor locks +0.05R
+        self.assertGreater(sl1, 10.075)
+        self.assertAlmostEqual(sl1, 10.075 + 0.05 * 0.25, places=6)
         # Even if market pulls back below avg, stop never drops below prev_sl
         sl_pull = pyramid_sl_after_add("BUY", 10.0, 0.25, 9.80, sl1, 1)
         self.assertGreaterEqual(sl_pull, sl1)
         # Add2 at +1.4R -> blended avg ~10.19, stop goes above blended breakeven
         sl2 = pyramid_sl_after_add("BUY", 10.0, 0.25, 10.19, sl1, 2)
         self.assertGreater(sl2, 10.19)
+        self.assertAlmostEqual(sl2, 10.19 + 0.05 * 0.25, places=6)
 
     def test_short_sl_ratchet_mirrors_long(self):
         from autotrader.hl_portfolio import pyramid_sl_after_add
         # init 10.0 short, R = 0.25, initial SL 10.25. Add1 avg 9.925
         sl1 = pyramid_sl_after_add("SELL", 10.0, 0.25, 9.925, 10.25, 1)
-        self.assertLess(sl1, 10.25)
-        self.assertAlmostEqual(sl1, 10.0 - 0.05 * 0.25, places=6)
+        self.assertLess(sl1, 9.925)
+        self.assertAlmostEqual(sl1, 9.925 - 0.05 * 0.25, places=6)
         sl2 = pyramid_sl_after_add("SELL", 10.0, 0.25, 9.81, sl1, 2)
-        self.assertAlmostEqual(sl2, 9.81 * (1 - 0.0008), places=6)
+        self.assertAlmostEqual(sl2, 9.81 - 0.05 * 0.25, places=6)
+
+    def test_short_ratchet_never_ratchets_above_blended_entry_like_avax(self):
+        from autotrader.hl_portfolio import pyramid_sl_after_add
+        # Live regression: AVAX short init 5.8404, R=0.146, scaled short to avg 5.7939 -> SL must stay < 5.7939
+        sl1 = pyramid_sl_after_add("SELL", 5.8404, 0.146, 5.7939, 5.9864, 1)
+        self.assertLess(sl1, 5.7939)
+        self.assertAlmostEqual(sl1, 5.7939 - 0.05 * 0.146, places=6)
 
 
 class TestEnsureProtectiveWithSqliteRow(unittest.TestCase):

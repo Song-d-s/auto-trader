@@ -226,17 +226,12 @@ def pyramid_spec(mandate):
 
 
 def pyramid_sl_after_add(side, init_ep, init_r_unit, new_avg_ep, prev_sl, adds_done):
-    """Ratchet stop after tranche fill; never loosens SL in trade direction."""
+    """Ratchet stop after tranche fill; lock +0.05R on blended entry, never loosen SL."""
     d = 1.0 if side == "BUY" else -1.0
     if adds_done <= 0:
         return prev_sl
-    if adds_done == 1:
-        cand = new_avg_ep - d * 0.35 * init_r_unit
-        lock1 = init_ep + d * 0.05 * init_r_unit
-        cand = max(cand, lock1) if d > 0 else min(cand, lock1)
-    else:
-        cand = new_avg_ep * (1.0 + d * 0.0008)
-    return max(prev_sl, cand) if d > 0 else min(prev_sl, cand)
+    lock = new_avg_ep + d * 0.05 * init_r_unit
+    return max(prev_sl, lock) if d > 0 else min(prev_sl, lock)
 
 
 def maker_touch_price(side, bid, ask, offset_bps, sz_dec):

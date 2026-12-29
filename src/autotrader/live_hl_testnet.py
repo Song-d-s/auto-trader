@@ -275,7 +275,16 @@ def orphan_adoption_values(coin, pos, frontend_orders, open_ts_ms, cfg, sz_dec):
         elif "Take Profit" in ot:
             tp_px = float(o["triggerPx"])
     if sl_px is None or tp_px is None:
-        f_sl, f_tp = build_brackets(ep, side, max(float(cfg.get("min_stop_bps", 30)) / 10000.0, 0.005), float(cfg.get("tp_rr_multiple", 2.0)), sz_dec)
+        m = (cfg.get("mandates") or {}).get(coin) or {}
+        stop_spec = m.get("stop") or {}
+        if stop_spec.get("mode") == "fixed" and stop_spec.get("bps"):
+            stop_frac = float(stop_spec["bps"]) / 10000.0
+        elif stop_spec.get("min_bps"):
+            stop_frac = max(float(stop_spec["min_bps"]), 100.0) / 10000.0
+        else:
+            stop_frac = max(float(cfg.get("min_stop_bps", 30)) / 10000.0, 0.005)
+        tp_rr = float(m.get("tp_rr", cfg.get("tp_rr_multiple", 2.0)))
+        f_sl, f_tp = build_brackets(ep, side, stop_frac, tp_rr, sz_dec)
         sl_px = sl_px if sl_px is not None else f_sl
         tp_px = tp_px if tp_px is not None else f_tp
     margin = float(pos.get("marginUsed") or (sz * ep / max(lev, 1e-9)))

@@ -137,6 +137,16 @@ class TestHlTestnetHelpers(unittest.TestCase):
         self.assertGreater(vals2[4], 390.29)
         self.assertLess(vals2[5], 390.29)
 
+    def test_orphan_fallback_brackets_follow_mandate_not_50bps_default(self):
+        cfg = {
+            "min_stop_bps": 30, "tp_rr_multiple": 2.0,
+            "mandates": {"BTC": {"stop": {"mode": "fixed", "bps": 120}, "tp_rr": 3.0}},
+        }
+        pos = {"coin": "BTC", "szi": "-0.00201", "entryPx": "49675.0", "leverage": {"value": 7}}
+        vals = orphan_adoption_values("BTC", pos, [], 1798360517000, cfg, 5)
+        self.assertAlmostEqual(vals[4], 49675.0 * 1.012, delta=2.0)
+        self.assertAlmostEqual(vals[5], 49675.0 * (1 - 0.012 * 3.0), delta=5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

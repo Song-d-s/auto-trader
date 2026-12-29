@@ -185,6 +185,12 @@ def build_status_snapshot(conn=None, refresh_live=True, fast=False):
             "SELECT COUNT(*), COALESCE(SUM(pnl),0), SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END), AVG(clv) "
             "FROM live_orders WHERE status='SETTLED'"
         ).fetchone()
+        filled_clv = conn.execute(
+            "SELECT COUNT(clv), AVG(clv) FROM live_orders WHERE size_matched > 0 AND clv IS NOT NULL"
+        ).fetchone()
+        quote_clv = conn.execute(
+            "SELECT COUNT(clv), AVG(clv) FROM live_orders WHERE status='CANCELED' AND size_matched <= 0 AND clv IS NOT NULL"
+        ).fetchone()
 
         cache_raw = storage.kv_get(conn, "pm_live_port_cache_json", "")
         try:
@@ -258,6 +264,10 @@ def build_status_snapshot(conn=None, refresh_live=True, fast=False):
                 "realized_pnl": round(float(agg[1] or 0.0), 4),
                 "wins": int(agg[2] or 0),
                 "avg_clv": round(float(agg[3]), 4) if agg[3] is not None else None,
+                "filled_clv_count": int(filled_clv[0] or 0),
+                "avg_filled_clv": round(float(filled_clv[1]), 4) if filled_clv[1] is not None else None,
+                "quote_clv_count": int(quote_clv[0] or 0),
+                "avg_quote_clv": round(float(quote_clv[1]), 4) if quote_clv[1] is not None else None,
             },
             "open_bets": open_bets,
             "recent_orders": [_row_dict(r) for r in recent_rows],

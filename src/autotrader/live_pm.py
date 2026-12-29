@@ -621,6 +621,174 @@ def reconcile_open_orders(conn, sess_open):
     return added
 
 
+def allocate_buys_fifo(rows, buy_acts):
+    """Allocate wallet BUY fills to our buy rows FIFO, bounded by size, exact limit price, and live lifetime."""
+    rows_sorted = sorted(rows, key=lambda r: (str(r["placed_at"] or ""), int(r["id"])))
+    caps = {int(r["id"]): max(0.0, float(r["shares"] or 0.0)) for r in rows_sorted}
+    prices = {int(r["id"]): float(r["price"] or 0.0) for r in rows_sorted}
+    pts = {}
+    exps = {}
+    for r in rows_sorted:
+        rid = int(r["id"])
+        pt = parse_iso(r["placed_at"])
+        pts[rid] = pt.timestamp() if pt is not None else None
+        exp_raw = r["expiration"] if "expiration" in r.keys() else None
+        exps[rid] = _epoch_or_none(exp_raw)
+    alloc = {}
+    for r in rows_sorted:
+        rid = int(r["id"])
+        old_sm = float(r["size_matched"]) if "size_matched" in r.keys() and r["size_matched"] is not None else 0.0
+        alloc[rid] = min(caps[rid], max(0.0, old_sm))
+    pools = [{"shares": max(0.0, float(a["shares"] or 0.0)), "price": float(a["price"]), "ts": a["ts"]} for a in sorted(buy_acts, key=lambda a: a["ts"])]
+
+    def _matches(rid, act):
+        ats = act["ts"].timestamp()
+        if abs(act["price"] - prices[rid]) > 0.0049:
+            return False
+        if pts[rid] is not None and ats < pts[rid] - 120:
+            return False
+        if exps[rid] is not None and ats > exps[rid] + 120:
+            return False
+        return True
+
+    for r in rows_sorted:
+        rid = int(r["id"])
+        want = alloc[rid]
+        if want <= 1e-9:
+            continue
+        for p in pools:
+            if p["shares"] <= 1e-9 or not _matches(rid, p):
+                continue
+            take = min(want, p["shares"])
+            p["shares"] -= take
+            want -= take
+            if want <= 1e-9:
+                break
+
+    for p in pools:
+        rem = p["shares"]
+        if rem <= 1e-9:
+            continue
+        for r in rows_sorted:
+            rid = int(r["id"])
+            avail = caps[rid] - alloc[rid]
+            if avail <= 1e-9 or not _matches(rid, p):
+                continue
+            take = min(rem, avail)
+            alloc[rid] += take
+            rem -= take
+            if rem <= 1e-9:
+                break
+    return alloc
+
+
+def reconcile_wallet_fills(conn, client, sess_open=None, activity_items=None):
+    """Recover fills that vanished from open orders / get_order (CLOB evicts filled orders, get_order 404s).
+
+    Ground truth is wallet TRADE activity from list_activity, never manual wallet buys that match no order row.
+    Includes CANCELED rows so a premature CANCELED mark is healed on a later tick.
+    """
+    if activity_items is None:
+        try:
+            pag = client.list_activity(user=client.wallet, activity_types=["TRADE"], full_history=True, page_size=100)
+            items = []
+            for a in pag.iter_items():
+                items.append(a)
+                if len(items) >= 500:
+                    break
+        except Exception:
+            return 0
+    else:
+        items = list(activity_items or [])
+
+    buys_by_token = {}
+    for a in items:
+        if str(_g(a, "side", "") or "").upper() != "BUY":
+            continue
+        tid = str(_g(a, "asset_id", "") or _g(a, "token_id", "") or "")
+        ts = parse_iso(str(_g(a, "timestamp", "") or ""))
+        try:
+            sh = float(_g(a, "shares", 0) or 0)
+            px = float(_g(a, "price", 0) or 0)
+        except (TypeError, ValueError):
+            continue
+        if not tid or sh <= 0 or ts is None:
+            continue
+        buys_by_token.setdefault(tid, []).append({"shares": sh, "price": px, "ts": ts})
+    if not buys_by_token:
+        return 0
+
+    sess_open = sess_open or {}
+    updated = 0
+    for tid, acts in buys_by_token.items():
+        rows = conn.execute(
+            "SELECT id, order_id, placed_at, expiration, price, shares, size_matched, status, note FROM live_orders WHERE token_id=? ORDER BY placed_at ASC, id ASC",
+            (tid,),
+        ).fetchall()
+        if not rows:
+            continue
+        alloc = allocate_buys_fifo(rows, acts)
+        for r in rows:
+            if r["status"] == "SETTLED":
+                continue
+            m = alloc.get(int(r["id"]), 0.0)
+            old_sm = float(r["size_matched"] or 0.0)
+            if m <= old_sm + 1e-6:
+                continue
+            is_open = str(r["order_id"] or "") in sess_open
+            target_sh = float(r["shares"] or 0.0)
+            if is_open and m < target_sh - 1e-6:
+                conn.execute("UPDATE live_orders SET size_matched=?, last_sync_at=? WHERE id=?", (m, utc_iso(), r["id"]))
+            else:
+                conn.execute(
+                    "UPDATE live_orders SET status='FILLED', size_matched=?, last_sync_at=?, note=? WHERE id=?",
+                    (m, utc_iso(), r["note"] if r["status"] == "FILLED" else "FILL_RECONCILED_ACTIVITY", r["id"]),
+                )
+            updated += 1
+            storage.log_signal(
+                conn, "pm", r["id"], "LIVE_FILL_RECOVERED",
+                f"reconciled wallet fill {m:g}/{target_sh:g} sh @ {float(r['price']):.3f} (was {r['status']} sm={old_sm:g})",
+                tid,
+            )
+    if updated:
+        conn.commit()
+    return updated
+
+
+def snapshot_kickoff_clv(conn, now, window_min=15):
+    """Record kickoff-window midpoint on close_prob/clv for fills, early exits, and unfilled bids."""
+    rows = conn.execute("SELECT id, token_id, price, game_start FROM live_orders WHERE close_prob IS NULL AND token_id IS NOT NULL").fetchall()
+    targets = []
+    for r in rows:
+        gm_ts = parse_iso(r["game_start"])
+        if gm_ts is None:
+            continue
+        mins = (gm_ts - now).total_seconds() / 60.0
+        if -window_min <= mins <= 0:
+            targets.append(r)
+    if not targets:
+        return 0
+    try:
+        books = get_books(list({str(r["token_id"]) for r in targets})) or {}
+    except Exception:
+        return 0
+    n = 0
+    for r in targets:
+        b = books.get(str(r["token_id"])) or {}
+        bb, ba = b.get("best_bid"), b.get("best_ask")
+        if bb is None or ba is None:
+            continue
+        close_p = round((float(bb) + float(ba)) / 2, 5)
+        conn.execute(
+            "UPDATE live_orders SET close_prob=?, clv=? WHERE id=? AND close_prob IS NULL",
+            (close_p, round(close_p - float(r["price"]), 5), r["id"]),
+        )
+        n += 1
+    if n:
+        storage.log_signal(conn, "pm", None, "LIVE_CLV_SNAP", f"recorded kickoff close on {n} orders (incl. unfilled quote CLV)", "")
+    return n
+
+
 def maintain_live(conn, cfg, client):
     import fcntl
     from pathlib import Path
@@ -667,6 +835,18 @@ def _maintain_live_impl(conn, cfg, client):
             pass
         try:
             storage.log_signal(conn, "pm", None, "LIVE_RECONCILE_ERR", str(e)[:160], "")
+        except Exception:
+            pass
+
+    try:
+        reconcile_wallet_fills(conn, client, sess_open=sess_open)
+    except Exception as e:
+        try:
+            conn.rollback()
+        except Exception:
+            pass
+        try:
+            storage.log_signal(conn, "pm", None, "LIVE_FILL_RECON_ERR", str(e)[:160], "")
         except Exception:
             pass
 
@@ -734,14 +914,6 @@ def _maintain_live_impl(conn, cfg, client):
                     (sm, utc_iso(), r["id"]),
                 )
         elif r["status"] == "FILLED":
-            if mins_to_start is not None and mins_to_start <= 0 and r["close_prob"] is None:
-                b = get_books([r["token_id"]]).get(str(r["token_id"]), {})
-                bb, ba = b.get("best_bid"), b.get("best_ask")
-                close_p = ((bb + ba) / 2) if (bb is not None and ba is not None) else r["price"]
-                conn.execute(
-                    "UPDATE live_orders SET close_prob=?, clv=? WHERE id=?",
-                    (close_p, round(close_p - r["price"], 5), r["id"]),
-                )
             if mins_to_start is not None and mins_to_start <= -60:
                 gm = get_gm(r["market_id"])
                 if gm and gm.get("closed"):
@@ -782,6 +954,9 @@ def _maintain_live_impl(conn, cfg, client):
             conn.execute("UPDATE live_orders SET status=?, size_matched=?, last_sync_at=? WHERE id=?", (st, sm, utc_iso(), r["id"]))
         conn.commit()
         storage.log_signal(conn, "pm", None, "LIVE_CANCEL", f"requested cancel of {len(ids)} orders (cutoff/STOP/halt)", "")
+
+    snapshot_kickoff_clv(conn, now)
+    conn.commit()
 
     if (stop_file_exists() or halted) and sess_open:
         canceled_all = cancel_all_own_orders(client)

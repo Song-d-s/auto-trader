@@ -671,3 +671,118 @@ class TestLiveStallSafeguards(unittest.TestCase):
         reconcile_open_orders(conn, {"o1": {"id": "o1", "side": "BUY", "asset_id": "tok1", "price": 0.11, "original_size": 10, "size_matched": 0}})
         self.assertEqual(conn.execute("SELECT status FROM live_orders WHERE order_id='o1'").fetchone()[0], "LIVE")
         conn.close()
+
+
+class TestKickoffClvSnapshot(unittest.TestCase):
+    def test_snapshots_fills_early_exits_and_unfilled_quotes_only_near_kickoff(self):
+        import sqlite3
+        from datetime import datetime, timezone
+        from autotrader.live_pm import snapshot_kickoff_clv
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.execute("CREATE TABLE live_orders (id INTEGER PRIMARY KEY, token_id TEXT, price REAL, game_start TEXT, close_prob REAL, clv REAL)")
+        conn.execute("CREATE TABLE signal_log (ts TEXT, module TEXT, ref TEXT, action TEXT, reason TEXT, detail TEXT)")
+        rows = [
+            (1, "t_fill", 0.18, "2026-12-27T11:58:00+00:00", None, None),
+            (2, "t_sold", 0.15, "2026-12-27T11:58:00+00:00", None, None),
+            (3, "t_unfilled", 0.11, "2026-12-27T11:58:00+00:00", None, None),
+            (4, "t_stale", 0.20, "2026-12-27T11:00:00+00:00", None, None),
+            (5, "t_pre", 0.30, "2026-12-27T12:10:00+00:00", None, None),
+        ]
+        conn.executemany("INSERT INTO live_orders VALUES (?,?,?,?,?,?)", rows)
+        books = {
+            "t_fill": {"best_bid": 0.20, "best_ask": 0.22},
+            "t_sold": {"best_bid": 0.20, "best_ask": 0.22},
+            "t_unfilled": {"best_bid": 0.20, "best_ask": 0.22},
+            "t_stale": {"best_bid": 0.99, "best_ask": 1.0},
+        }
+        now = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
+        with mock.patch("autotrader.live_pm.get_books", return_value=books) as gb:
+            n = snapshot_kickoff_clv(conn, now)
+        self.assertEqual(n, 3)
+        self.assertEqual(gb.call_count, 1)
+        out = {r[0]: (r[1], r[2]) for r in conn.execute("SELECT id, close_prob, clv FROM live_orders")}
+        self.assertAlmostEqual(out[1][0], 0.21)
+        self.assertAlmostEqual(out[1][1], 0.03, places=4)
+        self.assertAlmostEqual(out[2][1], 0.06, places=4)
+        self.assertAlmostEqual(out[3][1], 0.10, places=4)
+        self.assertIsNone(out[4][0])
+        self.assertIsNone(out[5][0])
+
+
+class TestWalletFillReconcile(unittest.TestCase):
+    def _conn(self):
+        import sqlite3
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "CREATE TABLE live_orders (id INTEGER PRIMARY KEY, order_id TEXT, token_id TEXT, placed_at TEXT, "
+            "expiration REAL, price REAL, shares REAL, size_matched REAL, status TEXT, note TEXT, last_sync_at TEXT)"
+        )
+        conn.execute("CREATE TABLE signal_log (ts TEXT, module TEXT, ref TEXT, action TEXT, reason TEXT, detail TEXT)")
+        return conn
+
+    def test_fifo_allocation_respects_expiry_and_exact_price(self):
+        import time
+        from autotrader.live_pm import allocate_buys_fifo
+        from autotrader.util import parse_iso
+        exp1 = int(parse_iso("2026-12-25T17:01:43Z").timestamp())
+        rows = [
+            {"id": 37, "placed_at": "2026-12-25T15:00:45Z", "expiration": exp1, "price": 0.22, "shares": 5.0},
+            {"id": 41, "placed_at": "2026-12-25T16:05:42Z", "expiration": exp1 + 40000, "price": 0.22, "shares": 5.0},
+            {"id": 42, "placed_at": "2026-12-25T16:06:00Z", "expiration": exp1 + 40000, "price": 0.23, "shares": 5.0},
+        ]
+        acts = [{"shares": 5.0, "price": 0.22, "ts": parse_iso("2026-12-25T23:32:34Z")}]
+        alloc = allocate_buys_fifo(rows, acts)
+        self.assertEqual(alloc[37], 0.0)  # expired at 17:01 before 23:32 fill
+        self.assertEqual(alloc[41], 5.0)  # live across fill at exact 0.22 price
+        self.assertEqual(alloc[42], 0.0)  # wrong limit price
+
+    def test_reconcile_recovers_cancelled_missed_fills_idempotently(self):
+        from types import SimpleNamespace
+        from autotrader.live_pm import reconcile_wallet_fills
+        from autotrader.util import parse_iso
+
+        conn = self._conn()
+        e_hull = parse_iso("2026-12-26T04:05:40Z").timestamp()
+        e_ful_old = parse_iso("2026-12-25T17:01:43Z").timestamp()
+        e_ful_open = parse_iso("2026-12-26T04:05:40Z").timestamp()
+        e_cp = parse_iso("2026-12-27T16:50:34Z").timestamp()
+        rows = [
+            (40, "o_hull", "t_hull", "2026-12-25T16:05:41Z", e_hull, 0.15, 7.0, 7.0, "SETTLED", "SOLD_EXIT"),
+            (37, "o_ful1", "t_ful", "2026-12-25T15:00:45Z", e_ful_old, 0.22, 5.0, 0.0, "CANCELED", "CANCELED"),
+            (41, "o_ful2", "t_ful", "2026-12-25T16:05:42Z", e_ful_open, 0.22, 5.0, 0.0, "CANCELED", None),
+            (46, "o_cp", "t_cp", "2026-12-27T04:49:35Z", e_cp, 0.11, 10.0, 0.0, "CANCELED", "not_on_book"),
+            (99, "o_unfilled", "t_ful", "2026-12-25T17:02:00Z", e_ful_open, 0.21, 5.0, 0.0, "CANCELED", "CANCELED"),
+        ]
+        conn.executemany("INSERT INTO live_orders (id,order_id,token_id,placed_at,expiration,price,shares,size_matched,status,note) VALUES (?,?,?,?,?,?,?,?,?,?)", rows)
+        conn.commit()
+
+        acts = [
+            SimpleNamespace(side="BUY", asset_id="t_hull", shares="7.0", price="0.15", timestamp="2026-12-25 16:49:17+00:00"),
+            SimpleNamespace(side="SELL", asset_id="t_hull", shares="7.0", price="0.18", timestamp="2026-12-26 16:31:56+00:00"),
+            SimpleNamespace(side="BUY", asset_id="t_ful", shares="5.0", price="0.22", timestamp="2026-12-25 23:32:34+00:00"),
+            SimpleNamespace(side="BUY", asset_id="t_cp", shares="10.0", price="0.11", timestamp="2026-12-27 12:14:31+00:00"),
+            SimpleNamespace(side="BUY", asset_id="t_manual", shares="50.0", price="0.50", timestamp="2026-12-27 13:00:00+00:00"),
+        ]
+        pag = mock.Mock()
+        pag.iter_items.return_value = iter(acts)
+        client = mock.Mock()
+        client.wallet = "0xWALLET"
+        client.list_activity.return_value = pag
+
+        n = reconcile_wallet_fills(conn, client, sess_open={})
+        self.assertEqual(n, 2)
+        got = {r[0]: (r[1], r[2]) for r in conn.execute("SELECT id, status, size_matched FROM live_orders")}
+        self.assertEqual(got[40], ("SETTLED", 7.0))  # settled row untouched
+        self.assertEqual(got[37], ("CANCELED", 0.0)) # expired long before fill -> not stolen
+        self.assertEqual(got[41], ("FILLED", 5.0))   # actual order that was live at fill time
+        self.assertEqual(got[46], ("FILLED", 10.0))
+        self.assertEqual(got[99], ("CANCELED", 0.0))
+
+        # Second run must be a no-op (no duplicate double counting)
+        self.assertEqual(reconcile_wallet_fills(conn, client, sess_open={}), 0)
+
+        # API failure returns 0 and leaves DB untouched
+        client.list_activity.side_effect = RuntimeError("network down")
+        self.assertEqual(reconcile_wallet_fills(conn, client, sess_open={}), 0)
