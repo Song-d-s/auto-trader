@@ -124,6 +124,7 @@ def main(argv=None):
     p_ps.add_argument("--print-json", action="store_true")
     p_hw = sub.add_parser("hl-htf-walkforward")
     p_hw.add_argument("--out-dir", default="")
+    sub.add_parser("hl-frozen-oos")
     sub.add_parser("key-status")
     p_ks = sub.add_parser("key-set")
     p_ks.add_argument("key")
@@ -294,6 +295,20 @@ def main(argv=None):
         for c in rep["cells"]:
             pm = c["pooled_oos"]
             print(f"  {c['label']}: N={pm['trade_count']} net=${pm['net_pnl']:+.2f} exp={pm['expectancy_usd']} $/tr sharpe={pm['sharpe_daily']} ({pm['flag']})")
+        return 0
+    if args.cmd == "hl-frozen-oos":
+        from .hl_frozen_oos import run_frozen_oos, write_frozen_oos_report
+        rep = run_frozen_oos()
+        jp = write_frozen_oos_report(rep)
+        print(f"Wrote {jp} (one-shot frozen window {rep['window']['start_iso']} -> {rep['window']['end_iso']})")
+        for r in rep["results"]:
+            print(f"  {r['label']}:")
+            for c in ("BTC", "ETH", "SOL"):
+                m = r["by_coin"][c]
+                exp = m["expectancy_usd"] if m["expectancy_usd"] is not None else float("nan")
+                print(f"    {c}: N={m['trade_count']} net=${m['net_pnl']:+.2f} exp=${exp:+.4f}/tr sharpe={m['sharpe_daily']} ({m['flag']})")
+            pm = r["pooled_portfolio"]
+            print(f"    pooled: N={pm['trade_count']} net=${pm['net_pnl']:+.2f} sharpe={pm['sharpe_daily']} ({pm['flag']})")
         return 0
     if args.cmd == "perp-scorecard":
         import json
