@@ -357,5 +357,57 @@ class TestWeeklySystemLine(unittest.TestCase):
         self.assertEqual(s["trades_7d"], 2)
 
 
+class TestDisabledPaperVenuesAndCli(unittest.TestCase):
+    def test_disabled_flat_venue_skips_all_market_and_funding_fetches(self):
+        conn = _mem_conn()
+        adapter = mock.Mock()
+        adapter.default_coins.return_value = ["BTC"]
+        adapter.mids.side_effect = AssertionError("mids() must not be fetched when disabled and flat")
+        cfg = _cfg()
+        cfg["perp_venues"]["fake"]["enabled"] = False
+        res = vp.tick_venue_paper(conn, "fake", full_cfg=cfg, adapter=adapter, now_ms=NOW_MS,
+                                  funding_fetcher=lambda *a: (_ for _ in ()).throw(AssertionError("funding fetched")))
+        self.assertFalse(res["enabled"])
+        self.assertFalse(res["running"])
+        adapter.mids.assert_not_called()
+
+    def test_disabled_venue_with_open_positions_still_protects_them(self):
+        conn = _mem_conn()
+        adapter = FakeAdapter(mids={"BTC": 80.0})
+        conn.execute(
+            "INSERT INTO venue_paper_positions(venue, coin, side, size, entry_price, sl_price, tp_price, leverage, margin_usd, risk_usd, open_ts_ms, mandate, funding_paid, last_funding_ts_ms) "
+            "VALUES('fake','BTC','BUY',1.0,100.0,90.0,110.0,3.0,33.33,3.0,?, 't', 0, ?)",
+            (NOW_MS - HOUR, NOW_MS - HOUR),
+        )
+        conn.commit()
+        cfg = _cfg()
+        cfg["perp_venues"]["fake"]["enabled"] = False
+        with mock.patch.object(vp, "compute_signal_series", return_value=_sig_up()):
+            res = vp.tick_venue_paper(conn, "fake", full_cfg=cfg, adapter=adapter, now_ms=NOW_MS,
+                                      funding_fetcher=lambda *a: [])
+        self.assertEqual(res["closed"], 1)  # SL still closes open risk even when disabled
+
+    def test_cli_main_no_local_import_shadowing(self):
+        from autotrader import __main__ as cli
+        fake_conn = mock.Mock()
+        with mock.patch.object(cli.storage, "connect", return_value=fake_conn), \
+             mock.patch("autotrader.hl_funding_p90.funding_p90_report", return_value={
+                 "window_start_iso": "s", "window_end_iso": "e", "is_complete": False,
+                 "trade_count": 0, "net_usd": 0.0, "expectancy_usd": None, "expectancy_r": None,
+                 "fees_paid_usd": 0.0, "funding_collected_usd": 0.0, "funding_paid_usd": 0.0,
+                 "funding_net_paid_usd": 0.0, "open_count_in_window": 0, "open_upnl_usd": 0.0,
+             }), \
+             mock.patch("autotrader.hl_funding_p90.default_public_funding_fetcher"), \
+             mock.patch("autotrader.venue_paper.perform_venue_action", return_value={"ok": True}) as pa:
+            with mock.patch.object(Path, "write_text", return_value=10), \
+                 mock.patch.object(Path, "mkdir", return_value=None):
+                rc1 = cli.main(["funding-p90-report"])
+            rc2 = cli.main(["venue-paper-action", "dydx", "toggle-off"])
+        self.assertEqual(rc1, 0)
+        self.assertEqual(rc2, 0)
+        pa.assert_called_once()
+        fake_conn.close.assert_called()
+
+
 if __name__ == "__main__":
     unittest.main()

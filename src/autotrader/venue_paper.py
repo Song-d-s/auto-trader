@@ -291,6 +291,8 @@ def tick_venue_paper(conn, venue_id, full_cfg=None, adapter=None, now_ms=None, f
     running = cfg.get("enabled", True) and kv_get(conn, f"vp_running_{venue_id}", "1") == "1"
 
     open_rows = conn.execute("SELECT * FROM venue_paper_positions WHERE venue=?", (venue_id,)).fetchall()
+    if not cfg.get("enabled", True) and not open_rows:
+        return {"venue": venue_id, "enabled": False, "running": False, "closed": 0, "opened": 0}
     coins_cfg = cfg.get("coins") or adapter.default_coins()
     marks, m_err = _marks_safe(adapter, open_rows, extra_coins=coins_cfg if running else None)
     fund_map = _accrue_open_funding(conn, open_rows, now_ms, fetcher=funding_fetcher)

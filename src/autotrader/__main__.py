@@ -314,8 +314,6 @@ def main(argv=None):
     if args.cmd == "funding-p90-report":
         import json
         from datetime import datetime, timezone
-        from . import storage
-        from .config import DATA_DIR
         from .hl_funding_p90 import default_public_funding_fetcher, funding_p90_report
         conn = storage.connect()
         try:

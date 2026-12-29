@@ -489,7 +489,7 @@
   "venue_paper_poll_sec": 25,
   "perp_venues": {
     "dydx": {
-      "enabled": true,
+      "enabled": false,
       "execution_mode": "paper",
       "virtual_capital_usd": 1000.0,
       "leverage": 5.0,
@@ -526,7 +526,7 @@
       }
     },
     "aster": {
-      "enabled": true,
+      "enabled": false,
       "execution_mode": "paper",
       "virtual_capital_usd": 1000.0,
       "leverage": 5.0,
@@ -563,7 +563,7 @@
       }
     },
     "lighter": {
-      "enabled": true,
+      "enabled": false,
       "execution_mode": "paper",
       "virtual_capital_usd": 1000.0,
       "leverage": 5.0,

@@ -5,12 +5,12 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](https://github.com/eggy-e4e/auto-trader)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
-**AutoTrader** is an open-source trading bot and native macOS menu bar widget for **Polymarket** (prediction markets / CLOB) and **Hyperliquid** (perpetual futures), with real-time simulated perp sleeves for **dYdX Chain**, **Aster**, and **Lighter**. A Python risk, execution, and quant engine runs underneath a glassmorphic **SwiftUI + AppKit** menu bar popover (with a toggleable floating desktop window mode).
+**AutoTrader** is an open-source trading bot and native macOS menu bar widget for **Polymarket** (prediction markets / CLOB) and **Hyperliquid** (perpetual futures), plus read-only **dYdX Chain**, **Aster**, and **Lighter** adapters and widget themes included as **paper-only demo adapters, not actively traded**. A Python risk, execution, and quant engine runs underneath a glassmorphic **SwiftUI + AppKit** menu bar popover (with a toggleable floating desktop window mode).
 
 It is built for traders and developers who want a small, inspectable **Polymarket trading bot** (post-only maker bids, external bookmaker sharp-fair odds, maker take-profit exits) and a **Hyperliquid testnet perpetuals bot** (per-pair strategy mandates, exchange-native stop-loss and locked maker take-profit, Taste & Scale pyramiding, multi-sleeve shadow research) that live in the macOS menu bar — not a browser tab.
 
 > **macOS only · Paper/mock by default · MIT licensed.**
-> Multi-DEX sleeves (`dYdX`, `Aster`, `Lighter`) are strictly **paper-only** in this release: live public market data in, simulated fills locally, zero real orders. Polymarket defaults to `paper` and Hyperliquid order routing is hard-guarded to **testnet** (`assert_testnet_url`).
+> Multi-DEX adapters (`dYdX`, `Aster`, `Lighter`) are strictly **paper-only** — **paper-only demo adapters, not actively traded**. They ship with `"enabled": false`, flat positions, no background price/funding polling, and adapter code + widget themes retained to demonstrate multi-DEX support. Historical paper P&L shown on their screens comes from earlier demo runs and is **not** a strategy this project relies on. Polymarket defaults to `paper` and Hyperliquid order routing is hard-guarded to **testnet** (`assert_testnet_url`).
 
 ## What it trades — at a glance
 
@@ -18,9 +18,9 @@ It is built for traders and developers who want a small, inspectable **Polymarke
 | --- | --- | --- | --- | --- |
 | **Polymarket** (sports & prediction markets) | Paper | **Yes — opt-in live CLOB** with `--confirm LIVE` and a revocable CLOB-scoped session key (Deposit Wallet Option A custody) | Python CLOB client; post-only GTD maker bids, maker exit sells, post-timeout open-order reconciliation | Coral red |
 | **Hyperliquid Testnet** (perpetuals) | Testnet mock orders | **$0 real money** — mock USDC orders on Hyperliquid's testnet exchange; mainnet API used read-only for public market data | Python `hyperliquid-python-sdk` client with hard testnet URL guard; isolated margin, SL/TP, maker TP | Mint green |
-| **dYdX Chain** (v4) | Paper | **No** — `assert_paper_only` raises `PermissionError` on any non-paper mode | Read-only `VenueAdapter` public mids/candles + local paper fills with explicit taker/maker fees & slippage | Indigo |
-| **Aster** | Paper | **No** — paper-only | Same shared paper perp engine (`venue_paper.py`) on live public prices | Champagne on espresso |
-| **Lighter** | Paper | **No** — paper-only | Same shared paper perp engine (`venue_paper.py`) on live public prices | Ice silver on slate |
+| **dYdX Chain** (v4) | Paper demo (disabled by default, `enabled: false`) | **No** — `assert_paper_only` raises `PermissionError` on any non-paper mode | Read-only `VenueAdapter` public mids/candles + local paper fills with explicit taker/maker fees & slippage; demo only, not actively traded | Indigo |
+| **Aster** | Paper demo (disabled by default, `enabled: false`) | **No** — paper-only | Same shared paper perp engine (`venue_paper.py`); demo only, not actively traded | Champagne on espresso |
+| **Lighter** | Paper demo (disabled by default, `enabled: false`) | **No** — paper-only | Same shared paper perp engine (`venue_paper.py`); demo only, not actively traded | Ice silver on slate |
 
 ## Screenshots
 
@@ -65,7 +65,7 @@ Yes. AutoTrader is MIT-licensed, written in Python (execution/risk engine) and S
 No. Real-order Hyperliquid code in this repository targets **testnet only** (mock USDC on Hyperliquid's test exchange). Mainnet endpoints are used read-only for public market data. The testnet client refuses mainnet URLs via `assert_testnet_url`.
 
 **Can AutoTrader place real orders on dYdX, Aster, or Lighter?**
-No. Those three venues run through a shared paper engine that enforces `execution_mode == "paper"` via `assert_paper_only` on every tick, snapshot, and widget action. Adapters are read-only HTTPS clients with no signing keys. Any keys saved in Settings for those venues are stored in Keychain for future integrations and are unused by the paper engine.
+No. They are **paper-only demo adapters, not actively traded**: `perp_venues.<venue>.enabled` is `false` by default so the background loop does no price or funding fetches for them, and all demo positions have been flattened. Their adapter code and platform widget themes remain in the app so you can inspect multi-DEX UI and architecture. Any losses recorded in their closed paper history are from a paused demo run, not from a live strategy. The shared paper engine enforces `execution_mode == "paper"` via `assert_paper_only` on every tick, snapshot, and widget action. Adapters are read-only HTTPS clients with no signing keys; any keys saved in Settings for those venues are stored in Keychain and unused by the paper engine.
 
 **Does the app store my master wallet private key?**
 No. For Polymarket live trading it uses a CLOB-scoped session key (Deposit Wallet custody), which cannot withdraw funds and can be revoked. Master keys are only entered interactively via hidden terminal prompts for explicit owner actions (such as authorizing a session key), and API/agent secrets entered in the widget go directly into macOS Keychain.
@@ -131,7 +131,7 @@ The widget is a control and status surface — it calls the Python CLI (`python 
 # Hyperliquid TESTNET loop (mock money; per-coin mandates + Taste & Scale + shadow sleeves)
 PYTHONPATH=src .venv/bin/python -m autotrader.live_hl_testnet
 
-# Multi-DEX PAPER perp loop (dYdX, Aster, Lighter — $0 real money, public market data + simulated fills)
+# Multi-DEX PAPER demo loop (paper-only demo adapters, not actively traded — disabled by default via enabled:false; $0 real money)
 PYTHONPATH=src .venv/bin/python -m autotrader venue-paper-loop
 PYTHONPATH=src .venv/bin/python -m autotrader venue-paper-loop --once     # single tick, useful for testing
 PYTHONPATH=src .venv/bin/python -m autotrader venue-paper-status          # JSON snapshot for all venues
