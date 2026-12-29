@@ -29,7 +29,6 @@ def _rising_candles(n=140, base=100.0):
 class FakeAdapter:
     venue_id = "fake"
     display_name = "Fake"
-    default_coins = lambda self: ["BTC"]
 
     def __init__(self, mids=None, tf=None):
         self._mids = mids or {"BTC": 120.0}

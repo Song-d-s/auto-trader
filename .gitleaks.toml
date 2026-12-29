@@ -1,0 +1,12 @@
+title = "AutoTrader Gitleaks Config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Dummy non-secret test fixture strings in tests/test_keychain.py"
+regexTarget = "match"
+regexes = [
+  '''my-secret-api-key-123''',
+  '''my-rotated-secret-456''',
+]
