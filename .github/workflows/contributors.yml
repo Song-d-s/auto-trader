@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
 
 jobs:
   update:
@@ -25,16 +26,38 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: python scripts/update_contributors.py --repo "$GITHUB_REPOSITORY"
 
-      - name: Commit updated ranking if changed
+      # Fails before anything is staged or pushed if any file outside CONTRIBUTORS.md
+      # or the README CONTRIBUTORS table markers was touched (or an untracked file exists).
+      - name: Verify only allowed contributor changes exist
+        run: python scripts/update_contributors.py --verify-changes
+
+      # Branch protection on main requires PR checks + 1 approving review, so the bot
+      # never pushes to main and never auto-merges — it opens a PR for a maintainer.
+      - name: Push bot branch and open review PR (if changed)
         env:
           GH_TOKEN: ${{ github.token }}
+          BRANCH: bot/contributors-${{ github.run_id }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          if git diff --quiet -- CONTRIBUTORS.md README.md; then
-            echo "No contributor changes to commit."
+          if git diff --quiet -- CONTRIBUTORS.md README.md && [ -z "$(git status --porcelain --untracked-files=all)" ]; then
+            echo "No contributor changes to propose."
             exit 0
           fi
-          git add CONTRIBUTORS.md README.md
-          git commit -m "chore: update contributor ranking [skip ci]"
-          git push origin main
+          python scripts/update_contributors.py --verify-changes
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git add -- CONTRIBUTORS.md README.md
+          git commit -m "chore: update contributor ranking"
+
+          # Close superseded open ranking PRs from earlier runs (never merges them).
+          gh pr list --repo "$GITHUB_REPOSITORY" --state open --limit 50 \
+            --json number,headRefName --jq '.[] | select(.headRefName | startswith("bot/contributors-")) | .number' \
+            | while read -r num; do
+                [ -n "$num" ] && gh pr close "$num" --repo "$GITHUB_REPOSITORY" --delete-branch || true
+              done
+
+          git push origin "$BRANCH"
+          gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "$BRANCH" \
+            --label docs \
+            --title "chore: update contributor ranking" \
+            --body "Automated \`CONTRIBUTORS.md\` and README contributors-table refresh from merged PRs (verified by \`scripts/update_contributors.py --verify-changes\` to touch only those two files/table block). Requires human maintainer review — not auto-merged."

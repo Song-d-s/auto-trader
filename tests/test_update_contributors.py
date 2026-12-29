@@ -1,11 +1,18 @@
 import unittest
 
+import subprocess
+import tempfile
+from pathlib import Path
+
 from scripts.update_contributors import (
     classify_pr,
     is_counted,
     rank_contributors,
     render_contributors_md,
     update_readme_block,
+    verify_git_working_tree,
+    verify_porcelain_only,
+    verify_readme_table_only,
 )
 
 
@@ -80,6 +87,82 @@ class TestContributorRanking(unittest.TestCase):
         self.assertEqual(update_readme_block(updated, "TABLE"), updated)
         with self.assertRaises(ValueError):
             update_readme_block("no markers", "TABLE")
+
+    def test_verify_readme_table_only_rejects_outside_changes(self):
+        base = "intro\n<!-- CONTRIBUTORS:START -->\nold\n<!-- CONTRIBUTORS:END -->\nfooter\n"
+        good = update_readme_block(base, "new table\nrows")
+        verify_readme_table_only(base, good)  # no exception
+        with self.assertRaises(ValueError):
+            verify_readme_table_only(base, "changed intro\n" + good)
+        with self.assertRaises(ValueError):
+            verify_readme_table_only(base, good.replace("\nfooter\n", "\nchanged footer\n"))
+        with self.assertRaises(ValueError):
+            verify_readme_table_only(base, good + "\n<!-- CONTRIBUTORS:START -->")
+
+    def test_verify_porcelain_only_allowlist(self):
+        self.assertEqual(
+            verify_porcelain_only(" M CONTRIBUTORS.md\n M README.md\n"),
+            ["CONTRIBUTORS.md", "README.md"],
+        )
+        self.assertEqual(verify_porcelain_only(""), [])
+        for bad in (
+            " M config.json\n",
+            "?? extra.py\n",
+            "M  .github/workflows/ci.yml\n",
+            "A  CONTRIBUTORS.md.bak\n",
+            "R  README.md -> docs/OTHER.md\n",
+        ):
+            with self.assertRaises(ValueError):
+                verify_porcelain_only(bad)
+
+    def test_git_working_tree_guard_in_real_git_repo(self):
+        with tempfile.TemporaryDirectory() as td:
+            subprocess.run(["git", "init", "-q"], cwd=td, check=True)
+            subprocess.run(["git", "config", "user.email", "t@t"], cwd=td, check=True)
+            subprocess.run(["git", "config", "user.name", "T"], cwd=td, check=True)
+            readme = Path(td) / "README.md"
+            readme.write_text(
+                f"top\n<!-- CONTRIBUTORS:START -->\nx\n<!-- CONTRIBUTORS:END -->\nbottom\n",
+                encoding="utf-8",
+            )
+            (Path(td) / "CONTRIBUTORS.md").write_text("c1\n", encoding="utf-8")
+            (Path(td) / "src.txt").write_text("keep\n", encoding="utf-8")
+            subprocess.run(["git", "add", "."], cwd=td, check=True)
+            subprocess.run(["git", "commit", "-qm", "init"], cwd=td, check=True)
+
+            # Clean tree -> verified, no changes
+            self.assertEqual(verify_git_working_tree(td), [])
+
+            # Allowed: contributors + README table only
+            (Path(td) / "CONTRIBUTORS.md").write_text("c2\n", encoding="utf-8")
+            readme.write_text(
+                f"top\n<!-- CONTRIBUTORS:START -->\nupdated\n<!-- CONTRIBUTORS:END -->\nbottom\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(set(verify_git_working_tree(td)), {"CONTRIBUTORS.md", "README.md"})
+
+            # Disallowed: unrelated tracked file modified
+            (Path(td) / "src.txt").write_text("mutated\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                verify_git_working_tree(td)
+            (Path(td) / "src.txt").write_text("keep\n", encoding="utf-8")
+
+            # Disallowed: README outside table edited
+            readme.write_text(
+                f"top EDITED\n<!-- CONTRIBUTORS:START -->\nupdated\n<!-- CONTRIBUTORS:END -->\nbottom\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                verify_git_working_tree(td)
+
+            # Disallowed: untracked stray file left behind
+            readme.write_text(
+                f"top\n<!-- CONTRIBUTORS:START -->\nupdated\n<!-- CONTRIBUTORS:END -->\nbottom\n",
+                encoding="utf-8",
+            )
+            (Path(td) / "stray.log").write_text("log", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                verify_git_working_tree(td)
 
 
 if __name__ == "__main__":

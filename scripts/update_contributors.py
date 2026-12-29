@@ -153,11 +153,54 @@ def render_readme_table(ranked):
 
 def update_readme_block(readme_text, table_md):
     block = f"{README_START}\n{table_md}\n{README_END}"
-    if README_START in readme_text and README_END in readme_text:
+    if readme_text.count(README_START) == 1 and readme_text.count(README_END) == 1:
         pre = readme_text.split(README_START, 1)[0]
         post = readme_text.split(README_END, 1)[1]
         return pre + block + post
-    raise ValueError("README.md is missing CONTRIBUTORS markers")
+    raise ValueError("README.md must have exactly one pair of CONTRIBUTORS markers")
+
+
+ALLOWED_CHANGED_FILES = ("CONTRIBUTORS.md", "README.md")
+
+
+def verify_readme_table_only(old_readme, new_readme):
+    if (old_readme.count(README_START) != 1 or old_readme.count(README_END) != 1
+            or new_readme.count(README_START) != 1 or new_readme.count(README_END) != 1):
+        raise ValueError("README.md CONTRIBUTORS markers missing, duplicated, or malformed")
+    old_pre, old_post = old_readme.split(README_START, 1)[0], old_readme.split(README_END, 1)[1]
+    new_pre, new_post = new_readme.split(README_START, 1)[0], new_readme.split(README_END, 1)[1]
+    if old_pre != new_pre or old_post != new_post:
+        raise ValueError("README.md changed outside the CONTRIBUTORS table markers")
+
+
+def verify_porcelain_only(porcelain_text):
+    changed = []
+    for line in porcelain_text.splitlines():
+        if not line.strip():
+            continue
+        path = line[3:].strip().strip('"')
+        if " -> " in path:
+            raise ValueError(f"Renames are not allowed by contributors updater: {line}")
+        if path not in ALLOWED_CHANGED_FILES:
+            raise ValueError(f"Disallowed file change detected ({path}): {line}")
+        if path not in changed:
+            changed.append(path)
+    return changed
+
+
+def verify_git_working_tree(root=ROOT):
+    proc = subprocess.run(
+        ["git", "status", "--porcelain", "--untracked-files=all"],
+        cwd=root, capture_output=True, text=True, check=True,
+    )
+    changed = verify_porcelain_only(proc.stdout)
+    old = subprocess.run(
+        ["git", "show", "HEAD:README.md"],
+        cwd=root, capture_output=True, text=True, check=True,
+    ).stdout
+    new = (Path(root) / "README.md").read_text(encoding="utf-8")
+    verify_readme_table_only(old, new)
+    return changed
 
 
 def fetch_merged_prs(repo=None):
@@ -181,7 +224,14 @@ def main(argv=None):
     ap.add_argument("--out-md", default=str(ROOT / "CONTRIBUTORS.md"))
     ap.add_argument("--readme", default=str(ROOT / "README.md"))
     ap.add_argument("--dry-run", action="store_true", help="Print outputs without writing files")
+    ap.add_argument("--verify-changes", action="store_true",
+                    help="Verify only CONTRIBUTORS.md and the README contributors table changed, then exit")
     args = ap.parse_args(argv)
+
+    if args.verify_changes:
+        changed = verify_git_working_tree()
+        print(f"Verified contributor-only changes: {changed if changed else 'none'}")
+        return 0
 
     prs = json.loads(Path(args.from_json).read_text(encoding="utf-8")) if args.from_json else fetch_merged_prs(args.repo)
     ranked = rank_contributors(prs)
