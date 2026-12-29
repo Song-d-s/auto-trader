@@ -122,6 +122,8 @@ def main(argv=None):
     p_ps = sub.add_parser("perp-scorecard")
     p_ps.add_argument("--offline", action="store_true")
     p_ps.add_argument("--print-json", action="store_true")
+    p_hw = sub.add_parser("hl-htf-walkforward")
+    p_hw.add_argument("--out-dir", default="")
     sub.add_parser("key-status")
     p_ks = sub.add_parser("key-set")
     p_ks.add_argument("key")
@@ -283,6 +285,15 @@ def main(argv=None):
         import json
         from .hl_status import build_hl_snapshot
         print(json.dumps(build_hl_snapshot(refresh=True), ensure_ascii=False))
+        return 0
+    if args.cmd == "hl-htf-walkforward":
+        from .hl_htf_walkforward import run_htf_walkforward, write_walkforward_report
+        rep = run_htf_walkforward()
+        jp = write_walkforward_report(rep, out_dir=args.out_dir or None)
+        print(f"Wrote {jp} (OOS only, {rep['oos_window']['start_iso']} -> {rep['oos_window']['end_iso']}, {rep['oos_window']['fold_count']} folds)")
+        for c in rep["cells"]:
+            pm = c["pooled_oos"]
+            print(f"  {c['label']}: N={pm['trade_count']} net=${pm['net_pnl']:+.2f} exp={pm['expectancy_usd']} $/tr sharpe={pm['sharpe_daily']} ({pm['flag']})")
         return 0
     if args.cmd == "perp-scorecard":
         import json
