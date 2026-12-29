@@ -818,6 +818,7 @@ def snapshot_kickoff_clv(
             )
             n += 1
     late_filled = 0
+    backfill_wrote = False
     if client is not None:
         now_epoch = now.timestamp()
         late = []
@@ -839,6 +840,7 @@ def snapshot_kickoff_clv(
         late.sort(key=lambda t: (int(t[0]["tries"]), -t[1].timestamp(), int(t[0]["id"])))
         for r, gm_ts in late[:max_backfill]:
             gm_epoch = gm_ts.timestamp()
+            backfill_wrote = True
             try:
                 items = client.list_price_history(asset_id=str(r["token_id"]), as_of=int(gm_epoch)).first_page().items
             except Exception:
@@ -861,6 +863,8 @@ def snapshot_kickoff_clv(
                     "UPDATE live_orders SET clv_backfill_tries=COALESCE(clv_backfill_tries, 0)+1, clv_backfill_last_try=? WHERE id=?",
                     (now_epoch, r["id"]),
                 )
+    if n or backfill_wrote:
+        conn.commit()
     if n or late_filled:
         storage.log_signal(conn, "pm", None, "LIVE_CLV_SNAP", f"recorded kickoff close on {n + late_filled} orders ({late_filled} backfilled at historical kickoff)", "")
     return n + late_filled

@@ -935,6 +935,7 @@ class TestKickoffBackfillAndActivityBounds(unittest.TestCase):
             ("f1", "Will C win?", "Yes", "EPL", 0.2, 5.0, 5.0, "FILLED", 0.01),
             ("s1", "Will D win?", "Yes", "EPL", 0.2, 5.0, 5.0, "SETTLED", 0.03),
             ("r1", "Will E win?", "Yes", "EPL", 0.2, 5.0, 0.0, "REJECTED", 0.05),
+            ("e1", "Will F win?", "Yes", "EPL", 0.2, 5.0, 0.0, "EXPIRED", 0.04),
         ]
         conn.executemany(
             "INSERT INTO live_orders (order_id, token_id, market_id, match_key, question, outcome, league, price, shares, stake, model_prob, size_matched, status, clv, placed_at, expiration) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 1766800000)",
@@ -944,8 +945,8 @@ class TestKickoffBackfillAndActivityBounds(unittest.TestCase):
             with mock.patch("autotrader.live_status.STATUS_PATH", Path(td) / "status.json"), \
                  mock.patch("autotrader.live_status.automation_state", return_value={}):
                 snap = build_status_snapshot(conn=conn, refresh_live=False, fast=False)
-        self.assertEqual(snap["totals"]["quote_clv_count"], 1)
-        self.assertAlmostEqual(snap["totals"]["avg_quote_clv"], 0.02)
+        self.assertEqual(snap["totals"]["quote_clv_count"], 2)
+        self.assertAlmostEqual(snap["totals"]["avg_quote_clv"], 0.03, places=4)
     def test_backfill_retries_capped_and_cannot_starve_older_rows(self):
         from datetime import datetime, timedelta, timezone
         from types import SimpleNamespace
@@ -1019,3 +1020,25 @@ class TestKickoffBackfillAndActivityBounds(unittest.TestCase):
         self.assertEqual(allocate_buys_fifo(rows, late_act)[1], 0.0)
         near_act = [{"shares": 5.0, "price": 0.2, "ts": parse_iso("2026-12-20T14:00:00Z")}]
         self.assertEqual(allocate_buys_fifo(rows, near_act)[1], 5.0)
+    def test_backfill_cooldown_committed_without_caller_commit(self):
+        import sqlite3
+        import tempfile
+        from datetime import datetime, timezone
+        from pathlib import Path
+        from autotrader.live_pm import snapshot_kickoff_clv
+
+        with tempfile.TemporaryDirectory() as td:
+            dbp = Path(td) / "t.sqlite"
+            c1 = sqlite3.connect(dbp)
+            c1.row_factory = sqlite3.Row
+            c1.execute("CREATE TABLE live_orders (id INTEGER PRIMARY KEY, token_id TEXT, price REAL, game_start TEXT, close_prob REAL, clv REAL, clv_backfill_tries INTEGER NOT NULL DEFAULT 0, clv_backfill_last_try REAL)")
+            c1.execute("INSERT INTO live_orders (id, token_id, price, game_start) VALUES (1, 't1', 0.2, '2026-12-27T12:00:00+00:00')")
+            c1.commit()
+            client = mock.Mock()
+            client.list_price_history.side_effect = RuntimeError("boom")
+            snapshot_kickoff_clv(c1, datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc), client=client)
+            c2 = sqlite3.connect(dbp)
+            saved = c2.execute("SELECT clv_backfill_last_try FROM live_orders WHERE id=1").fetchone()[0]
+            c2.close()
+            c1.close()
+            self.assertIsNotNone(saved)
