@@ -682,19 +682,37 @@ def allocate_buys_fifo(rows, buy_acts):
     return alloc
 
 
-def reconcile_wallet_fills(conn, client, sess_open=None, activity_items=None):
+def reconcile_wallet_fills(
+    conn, client, sess_open=None, activity_items=None, max_activity_items=2000, lookback_days=7, now_ts=None
+):
     """Recover fills that vanished from open orders / get_order (CLOB evicts filled orders, get_order 404s).
 
-    Ground truth is wallet TRADE activity from list_activity, never manual wallet buys that match no order row.
-    Includes CANCELED rows so a premature CANCELED mark is healed on a later tick.
+    TradeActivity has no order_id, so fills match exact tick price within [placed_at, expiration] on this
+    bot-dedicated Deposit Wallet. Sells live in live_sales (never live_orders). Fetches BUY-only activity
+    bounded by the oldest recent unsettled row's placed_at, capped to a rolling lookback_days window so an
+    ancient stuck row cannot stretch start back indefinitely. Rows with activity older than expiration+120s
+    never match in allocate_buys_fifo. Includes CANCELED rows to heal premature CANCELED marks.
     """
     if activity_items is None:
+        now_ref = float(now_ts) if now_ts is not None else time.time()
+        cutoff_ts = now_ref - lookback_days * 86400
+        pts_list = []
+        for (p,) in conn.execute("SELECT placed_at FROM live_orders WHERE status != 'SETTLED'").fetchall():
+            dt = parse_iso(p) if p else None
+            if dt is not None and dt.timestamp() >= cutoff_ts - 120:
+                pts_list.append(dt.timestamp())
+        if not pts_list:
+            return 0
+        start_ts = max(int(min(pts_list)) - 120, int(cutoff_ts))
         try:
-            pag = client.list_activity(user=client.wallet, activity_types=["TRADE"], full_history=True, page_size=100)
+            pag = client.list_activity(
+                user=client.wallet, activity_types=["TRADE"], side="BUY",
+                start=start_ts, page_size=200,
+            )
             items = []
             for a in pag.iter_items():
                 items.append(a)
-                if len(items) >= 500:
+                if len(items) >= max_activity_items:
                     break
         except Exception:
             return 0
@@ -755,38 +773,73 @@ def reconcile_wallet_fills(conn, client, sess_open=None, activity_items=None):
     return updated
 
 
-def snapshot_kickoff_clv(conn, now, window_min=15):
-    """Record kickoff-window midpoint on close_prob/clv for fills, early exits, and unfilled bids."""
-    rows = conn.execute("SELECT id, token_id, price, game_start FROM live_orders WHERE close_prob IS NULL AND token_id IS NOT NULL").fetchall()
+def snapshot_kickoff_clv(conn, now, client=None, window_min=15, max_backfill=20):
+    """Record kickoff close_prob/clv for fills, early exits, and unfilled bids.
+
+    Near kickoff (-window_min..0 min): live batched midpoint (never snapshot later in-play books as close).
+    Missed window (mins < -window_min, e.g. daemon downtime): historical as_of lookup at kickoff timestamp
+    when client is provided. Strictly pre-kickoff (ts <= kickoff_ts, within 30 min before); never falls back
+    to a post-kickoff point even if the API returns one in a sparse market.
+    """
+    rows = conn.execute(
+        "SELECT id, token_id, price, game_start FROM live_orders WHERE close_prob IS NULL AND token_id IS NOT NULL ORDER BY game_start DESC"
+    ).fetchall()
     targets = []
+    late = []
     for r in rows:
         gm_ts = parse_iso(r["game_start"])
         if gm_ts is None:
             continue
         mins = (gm_ts - now).total_seconds() / 60.0
         if -window_min <= mins <= 0:
-            targets.append(r)
-    if not targets:
-        return 0
-    try:
-        books = get_books(list({str(r["token_id"]) for r in targets})) or {}
-    except Exception:
-        return 0
+            targets.append((r, gm_ts))
+        elif mins < -window_min and client is not None:
+            late.append((r, gm_ts))
     n = 0
-    for r in targets:
-        b = books.get(str(r["token_id"])) or {}
-        bb, ba = b.get("best_bid"), b.get("best_ask")
-        if bb is None or ba is None:
+    if targets:
+        try:
+            books = get_books(list({str(r["token_id"]) for r, _ in targets})) or {}
+        except Exception:
+            books = {}
+        for r, _ in targets:
+            b = books.get(str(r["token_id"])) or {}
+            bb, ba = b.get("best_bid"), b.get("best_ask")
+            if bb is None or ba is None:
+                continue
+            close_p = round((float(bb) + float(ba)) / 2, 5)
+            conn.execute(
+                "UPDATE live_orders SET close_prob=?, clv=? WHERE id=? AND close_prob IS NULL",
+                (close_p, round(close_p - float(r["price"]), 5), r["id"]),
+            )
+            n += 1
+    late_filled = 0
+    for r, gm_ts in late[:max_backfill]:
+        age_s = now.timestamp() - gm_ts.timestamp()
+        if age_s > 14 * 86400:
             continue
-        close_p = round((float(bb) + float(ba)) / 2, 5)
-        conn.execute(
-            "UPDATE live_orders SET close_prob=?, clv=? WHERE id=? AND close_prob IS NULL",
-            (close_p, round(close_p - float(r["price"]), 5), r["id"]),
-        )
-        n += 1
-    if n:
-        storage.log_signal(conn, "pm", None, "LIVE_CLV_SNAP", f"recorded kickoff close on {n} orders (incl. unfilled quote CLV)", "")
-    return n
+        try:
+            gm_epoch = gm_ts.timestamp()
+            items = client.list_price_history(asset_id=str(r["token_id"]), as_of=int(gm_epoch)).first_page().items
+            pre_pts = []
+            for p in items or []:
+                ts = p.timestamp.timestamp() if hasattr(p.timestamp, "timestamp") else float(p.timestamp)
+                if gm_epoch - 1800 <= ts <= gm_epoch:
+                    pre_pts.append((ts, float(p.price)))
+            if not pre_pts:
+                continue
+            close_p = round(max(pre_pts, key=lambda x: x[0])[1], 5)
+            if not (0 < close_p < 1):
+                continue
+            conn.execute(
+                "UPDATE live_orders SET close_prob=?, clv=? WHERE id=? AND close_prob IS NULL",
+                (close_p, round(close_p - float(r["price"]), 5), r["id"]),
+            )
+            late_filled += 1
+        except Exception:
+            continue
+    if n or late_filled:
+        storage.log_signal(conn, "pm", None, "LIVE_CLV_SNAP", f"recorded kickoff close on {n + late_filled} orders ({late_filled} backfilled at historical kickoff)", "")
+    return n + late_filled
 
 
 def maintain_live(conn, cfg, client):
@@ -955,7 +1008,7 @@ def _maintain_live_impl(conn, cfg, client):
         conn.commit()
         storage.log_signal(conn, "pm", None, "LIVE_CANCEL", f"requested cancel of {len(ids)} orders (cutoff/STOP/halt)", "")
 
-    snapshot_kickoff_clv(conn, now)
+    snapshot_kickoff_clv(conn, now, client=client)
     conn.commit()
 
     if (stop_file_exists() or halted) and sess_open:

@@ -280,6 +280,7 @@ def orphan_adoption_values(coin, pos, frontend_orders, open_ts_ms, cfg, sz_dec):
         if stop_spec.get("mode") == "fixed" and stop_spec.get("bps"):
             stop_frac = float(stop_spec["bps"]) / 10000.0
         elif stop_spec.get("min_bps"):
+            # Non-fixed (ATR/sigma) stops use the same 100 bps floor as _ensure_protective below; fixed bps above is never floored.
             stop_frac = max(float(stop_spec["min_bps"]), 100.0) / 10000.0
         else:
             stop_frac = max(float(cfg.get("min_stop_bps", 30)) / 10000.0, 0.005)

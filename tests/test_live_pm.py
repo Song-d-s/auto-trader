@@ -786,3 +786,162 @@ class TestWalletFillReconcile(unittest.TestCase):
         # API failure returns 0 and leaves DB untouched
         client.list_activity.side_effect = RuntimeError("network down")
         self.assertEqual(reconcile_wallet_fills(conn, client, sess_open={}), 0)
+
+
+class TestKickoffBackfillAndActivityBounds(unittest.TestCase):
+    def _conn(self):
+        import sqlite3
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "CREATE TABLE live_orders (id INTEGER PRIMARY KEY, order_id TEXT, token_id TEXT, placed_at TEXT, price REAL, shares REAL DEFAULT 5, size_matched REAL DEFAULT 0, expiration REAL, note TEXT, last_sync_at TEXT, game_start TEXT, close_prob REAL, clv REAL, status TEXT DEFAULT 'FILLED')"
+        )
+        conn.execute("CREATE TABLE signal_log (ts TEXT, module TEXT, ref TEXT, action TEXT, reason TEXT, detail TEXT)")
+        return conn
+
+    def test_missed_window_backfilled_from_kickoff_history_not_live_inplay_book(self):
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+        from autotrader.live_pm import snapshot_kickoff_clv
+
+        conn = self._conn()
+        rows = [
+            (1, "t_late", 0.20, "2026-12-27T12:00:00+00:00", None, None),   # 2h after kickoff -> backfill
+            (2, "t_stale_pt", 0.20, "2026-12-27T12:00:00+00:00", None, None),  # only pre-kickoff point 45m old -> skip
+            (3, "t_inplay_pt", 0.20, "2026-12-27T12:00:00+00:00", None, None), # point 5m after kickoff (in-play) -> skip
+            (4, "t_live", 0.20, "2026-12-27T13:55:00+00:00", None, None),      # inside 15m live window -> book mid
+            (5, "t_mixed", 0.20, "2026-12-27T12:00:00+00:00", None, None),     # items[-1] post-kickoff -> must pick pre point
+        ]
+        conn.executemany("INSERT INTO live_orders (id, token_id, price, game_start, close_prob, clv) VALUES (?,?,?,?,?,?)", rows)
+
+        def hist(asset_id, as_of):
+            from datetime import timedelta
+            gm = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
+            if asset_id == "t_mixed":
+                pts = [
+                    SimpleNamespace(timestamp=gm - timedelta(seconds=20), price=0.31),
+                    SimpleNamespace(timestamp=gm + timedelta(seconds=60), price=0.90),
+                ]
+            else:
+                ts_map = {
+                    "t_late": (gm - timedelta(seconds=31), 0.275),
+                    "t_stale_pt": (gm - timedelta(minutes=45), 0.44),
+                    "t_inplay_pt": (gm + timedelta(minutes=5), 0.63),
+                }
+                dt, px = ts_map[asset_id]
+                pts = [SimpleNamespace(timestamp=dt, price=px)]
+            return SimpleNamespace(first_page=lambda: SimpleNamespace(items=pts))
+
+        client = mock.Mock()
+        client.list_price_history.side_effect = hist
+        now = datetime(2026, 12, 27, 14, 0, tzinfo=timezone.utc)
+        books = {
+            "t_late": {"best_bid": 0.9, "best_ask": 1.0},  # in-play price must NOT be used for missed window
+            "t_stale_pt": {"best_bid": 0.9, "best_ask": 1.0},
+            "t_inplay_pt": {"best_bid": 0.9, "best_ask": 1.0},
+            "t_live": {"best_bid": 0.20, "best_ask": 0.22},
+        }
+        with mock.patch("autotrader.live_pm.get_books", return_value=books):
+            n = snapshot_kickoff_clv(conn, now, client=client)
+        self.assertEqual(n, 3)
+        out = {r[0]: (r[1], r[2]) for r in conn.execute("SELECT id, close_prob, clv FROM live_orders")}
+        self.assertAlmostEqual(out[1][0], 0.275)
+        self.assertAlmostEqual(out[1][1], 0.075, places=4)
+        self.assertIsNone(out[2][0])
+        self.assertIsNone(out[3][0])
+        self.assertAlmostEqual(out[4][0], 0.21)
+        self.assertAlmostEqual(out[5][0], 0.31)
+
+    def test_list_activity_uses_buy_side_and_oldest_unsettled_start_and_item_cap(self):
+        from types import SimpleNamespace
+        from autotrader.live_pm import reconcile_wallet_fills
+        from autotrader.util import parse_iso
+
+        conn = self._conn()
+        conn.executemany(
+            "INSERT INTO live_orders (id, order_id, token_id, placed_at, price, shares, size_matched, status) VALUES (?,?,?,?,?,?,?,?)",
+            [
+                (1, "o1", "t1", "2026-12-25T12:00:00Z", 0.2, 5.0, 0.0, "CANCELED"),
+                (2, "o2", "t1", "2026-12-27T12:00:00Z", 0.2, 5.0, 0.0, "LIVE"),
+            ],
+        )
+        client = mock.Mock()
+        client.wallet = "0xW"
+        pag = mock.Mock()
+        pag.iter_items.return_value = iter([
+            SimpleNamespace(side="BUY", asset_id="t1", shares="5", price="0.2", timestamp="2026-12-25 12:01:00+00:00"),
+            SimpleNamespace(side="BUY", asset_id="t1", shares="5", price="0.2", timestamp="2026-12-25 12:02:00+00:00"),
+        ])
+        client.list_activity.return_value = pag
+
+        n = reconcile_wallet_fills(conn, client, sess_open={}, max_activity_items=1)
+        self.assertEqual(n, 1)
+        kw = client.list_activity.call_args.kwargs
+        self.assertEqual(kw["side"], "BUY")
+        self.assertEqual(kw["start"], int(parse_iso("2026-12-25T12:00:00Z").timestamp()) - 120)
+        self.assertNotIn("full_history", kw)
+
+        # When all rows are SETTLED there is nothing to reconcile and no API call is made
+        client.list_activity.reset_mock()
+        conn.execute("UPDATE live_orders SET status='SETTLED'")
+        self.assertEqual(reconcile_wallet_fills(conn, client, sess_open={}), 0)
+        client.list_activity.assert_not_called()
+    def test_stuck_ancient_row_cannot_stretch_start_beyond_lookback(self):
+        from autotrader.live_pm import reconcile_wallet_fills
+        from autotrader.util import parse_iso
+
+        now_ts = parse_iso("2026-12-29T12:00:00Z").timestamp()
+        cutoff_ts = now_ts - 7 * 86400
+        client = mock.Mock()
+        client.wallet = "0xW"
+        pag = mock.Mock()
+        pag.iter_items.return_value = iter([])
+        client.list_activity.return_value = pag
+
+        # Only a 30-day-old stuck CANCELED row -> nothing recent to reconcile, no API call
+        conn = self._conn()
+        conn.execute(
+            "INSERT INTO live_orders (id, order_id, token_id, placed_at, price, shares, size_matched, status) VALUES (1,'o_old','t1','2026-11-29T12:00:00Z',0.2,5,0,'CANCELED')"
+        )
+        self.assertEqual(reconcile_wallet_fills(conn, client, sess_open={}, now_ts=now_ts), 0)
+        client.list_activity.assert_not_called()
+
+        # Ancient row plus a row just inside cutoff tolerance -> start clamps to cutoff_ts
+        conn.execute(
+            "INSERT INTO live_orders (id, order_id, token_id, placed_at, price, shares, size_matched, status) VALUES (2,'o_edge','t1',?,0.2,5,0,'CANCELED')",
+            (cutoff_ts - 60,),
+        )
+        from datetime import datetime, timezone
+        edge_iso = datetime.fromtimestamp(cutoff_ts - 60, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        conn.execute("UPDATE live_orders SET placed_at=? WHERE id=2", (edge_iso,))
+        reconcile_wallet_fills(conn, client, sess_open={}, now_ts=now_ts)
+        self.assertEqual(client.list_activity.call_args.kwargs["start"], int(cutoff_ts))
+
+    def test_quote_clv_excludes_partially_filled_canceled_bids(self):
+        import sqlite3
+        import tempfile
+        from pathlib import Path
+        from autotrader import storage
+        from autotrader.live_status import build_status_snapshot
+
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.executescript(storage.SCHEMA)
+        storage._migrate_live_schema(conn)
+        base = "2026-12-27T10:00:00+00:00"
+        rows = [
+            ("u1", "Will A win?", "Yes", "EPL", 0.2, 5.0, 0.0, "CANCELED", 0.02),
+            ("p1", "Will B win?", "Yes", "EPL", 0.2, 10.0, 2.5, "CANCELED", -0.08),
+            ("f1", "Will C win?", "Yes", "EPL", 0.2, 5.0, 5.0, "FILLED", 0.01),
+            ("s1", "Will D win?", "Yes", "EPL", 0.2, 5.0, 5.0, "SETTLED", 0.03),
+        ]
+        conn.executemany(
+            "INSERT INTO live_orders (order_id, token_id, market_id, match_key, question, outcome, league, price, shares, stake, model_prob, size_matched, status, clv, placed_at, expiration) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 1766800000)",
+            [(r[0], r[0], r[0], r[0], *r[1:5], 1.0, 0.5, *r[5:], base) for r in rows],
+        )
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch("autotrader.live_status.STATUS_PATH", Path(td) / "status.json"), \
+                 mock.patch("autotrader.live_status.automation_state", return_value={}):
+                snap = build_status_snapshot(conn=conn, refresh_live=False, fast=False)
+        self.assertEqual(snap["totals"]["quote_clv_count"], 1)
+        self.assertAlmostEqual(snap["totals"]["avg_quote_clv"], 0.02)
