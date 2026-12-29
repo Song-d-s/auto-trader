@@ -17,6 +17,23 @@ RISK_PAUSE_KV = "hl_tn_risk_pause_until_ms"
 RISK_PAUSE_LOGGED_KV = "hl_tn_risk_pause_logged_until_ms"
 MAX_POS_LOG_TS_KV = "hl_tn_maxpos_last_log_s"
 
+NEAR_DONCHIAN_LABEL = "NEAR Donchian Breakout"
+NEAR_DONCHIAN_CHECK_TRADES = 15
+
+
+def mandate_auto_disable_reason(label, closed_count, closed_pnl_sum, max_trades=NEAR_DONCHIAN_CHECK_TRADES):
+    """Return a disable reason for a labeled mandate reaching max_trades with net loss, else None.
+
+    Currently scoped to NEAR Donchian Breakout per user instruction; other labels are untouched.
+    """
+    if label != NEAR_DONCHIAN_LABEL:
+        return None
+    n = int(closed_count or 0)
+    net = float(closed_pnl_sum or 0.0)
+    if n >= int(max_trades) and net < 0.0:
+        return f"{label} reached {n} closed trades with net ${net:+.2f} < $0 — auto-disabled"
+    return None
+
 
 def next_utc_midnight_ms(now_ms):
     """Next 00:00:00.000 UTC strictly after now_ms (exact midnight rolls to next day)."""

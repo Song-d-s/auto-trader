@@ -205,6 +205,8 @@ def _feed_row(r):
         label, tone = "RISK PAUSE", "bad"
     elif action == "HL_TN_MAX_POS":
         label, tone = "MAX POS", "warn"
+    elif action == "HL_TN_AUTO_DISABLE":
+        label, tone = "AUTO OFF", "warn"
     else:
         label, tone = action.replace("HL_TN_", "") or "EVENT", "neutral"
     body = f"{reason} · {detail}" if detail and detail not in reason else reason

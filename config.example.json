@@ -287,32 +287,6 @@
         "maker_tp": true,
         "cooldown_min": 10
       },
-      "HYPE": {
-        "label": "HYPE Vol Breakout 15m",
-        "kind": "vol_breakout",
-        "tf_min": 15,
-        "params": {
-          "lookback": 20,
-          "vol_lookback": 20,
-          "vol_mult": 2.5
-        },
-        "stop": {
-          "mode": "atr",
-          "mult": 2.0,
-          "min_bps": 60,
-          "max_bps": 350
-        },
-        "tp_rr": 2.0,
-        "exit_flip": false,
-        "direction": "both",
-        "leverage": 8,
-        "risk_usd": 1.4,
-        "max_margin_usd": 25.0,
-        "entry_mode": "maker",
-        "maker_tp": true,
-        "maker_offset_bps": 0.0,
-        "cooldown_min": 10
-      },
       "XMR": {
         "label": "XMR 1h EMA Trend Flip",
         "kind": "ema_cross",
@@ -414,7 +388,8 @@
           "HYPE",
           "XMR"
         ],
-        "virtual_capital_usd": 120.0
+        "virtual_capital_usd": 120.0,
+        "enabled": false
       },
       {
         "id": "scalp_short_5m",
@@ -478,11 +453,12 @@
           "HYPE",
           "XMR"
         ],
-        "virtual_capital_usd": 120.0
+        "virtual_capital_usd": 120.0,
+        "enabled": false
       },
       {
         "id": "funding_carry",
-        "label": "HL\u2013Binance Funding Carry",
+        "label": "HL–Binance Funding Carry",
         "style": "carry",
         "kind": "funding_carry",
         "leverage": 3,

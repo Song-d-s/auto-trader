@@ -15,7 +15,7 @@ from .risk.hyperliquid import evaluate_perp_order
 from .hl_risk_guard import (
     MAX_OPEN_POSITIONS, MAX_POS_LOG_TS_KV, RISK_PAUSE_KV, RISK_PAUSE_LOGGED_KV,
     effective_max_open_positions, entry_slot_block_reason, evaluate_daily_risk_guard,
-    testnet_equity_and_upnl,
+    mandate_auto_disable_reason, testnet_equity_and_upnl,
 )
 from .util import utc_iso
 
@@ -887,7 +887,7 @@ def tick_hl_testnet(conn):
 
     for coin in coins:
         m = mandates.get(coin)
-        if not m or coin not in sz_map:
+        if not m or not m.get("enabled", True) or coin not in sz_map:
             continue
         if coin in pos_map or coin in open_db_coins or coin in pending_coins:
             continue
@@ -899,6 +899,22 @@ def tick_hl_testnet(conn):
             continue
         if time.time() < float(storage.kv_get(conn, f"hl_tn_cd_{coin}", "0") or 0):
             continue
+
+        m_label = m.get("label") or coin
+        dis_kv = f"hl_tn_mandate_auto_disabled_{m_label}"
+        if storage.kv_get(conn, dis_kv, ""):
+            continue
+        if m_label == "NEAR Donchian Breakout":
+            n_cl, sum_cl = conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(pnl),0) FROM hl_testnet_trades WHERE status='CLOSED' AND strategy=?",
+                (m_label,),
+            ).fetchone()
+            dis_reason = mandate_auto_disable_reason(m_label, n_cl, sum_cl)
+            if dis_reason:
+                storage.kv_set(conn, dis_kv, str(int(time.time() * 1000)))
+                storage.log_signal(conn, HALT_MODULE, coin, "HL_TN_AUTO_DISABLE", dis_reason, f"closed={n_cl} net=${sum_cl:+.2f}")
+                conn.commit()
+                continue
 
         b = _tf_bundle(info, coin, m, now_ms, tf_cache)
         if not b:

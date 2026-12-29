@@ -28,6 +28,8 @@ from .util import utc_iso
 COINS = ("BTC", "ETH", "SOL")
 KINDS = ("ema_state", "donchian", "vol_breakout")
 TF_MINUTES = (15, 60, 240)
+# Dropped by user on 2026-12-30: vol_breakout 15m lost in walk-forward OOS and is off the candidate list.
+DROPPED_CANDIDATE_CELLS = frozenset({("vol_breakout", 15)})
 DAY_MS = 86_400_000
 HOUR_MS = 3_600_000
 TRAIN_DAYS = 30
@@ -67,6 +69,10 @@ BRACKET_GRID = (
     ({"mode": "fixed", "bps": 150}, 2.0),
     ({"mode": "atr", "mult": 2.0, "min_bps": 60, "max_bps": 350}, 3.0),
 )
+
+
+def candidate_cells():
+    return [(kind, tf_min) for kind in KINDS for tf_min in TF_MINUTES if (kind, tf_min) not in DROPPED_CANDIDATE_CELLS]
 
 
 def grid_specs(kind):
@@ -305,76 +311,75 @@ def run_htf_walkforward(cache_dir=None, first_train_start_ms=DEFAULT_FIRST_TRAIN
     port_pool = make_port_cfg(COINS, len(COINS))
     cells = []
     t_start = time.time()
-    for kind in KINDS:
+    for kind, tf_min in candidate_cells():
         specs = grid_specs(kind)
-        for tf_min in TF_MINUTES:
-            fold_out = []
-            pooled_oos_trades = []
-            per_coin_oos_trades = {c: [] for c in COINS}
-            for f in folds:
-                a_tr, b_tr = bisect.bisect_left(t_1m, f["train_start_ms"]), bisect.bisect_left(t_1m, f["train_end_ms"])
-                a_te, b_te = bisect.bisect_left(t_1m, f["test_start_ms"]), bisect.bisect_left(t_1m, f["test_end_ms"])
-                train_summaries = []
-                for sidx, spec in enumerate(specs):
-                    evs = merge_event_lists([ev_cache[(kind, sidx, tf_min, c)] for c in COINS], a_tr, b_tr)
-                    tr, _ = run_portfolio_backtest(
-                        cd, {}, {}, {}, {}, BACKTEST_COST_MODEL, port_pool,
-                        exit_cfg=make_exit_cfg(spec), start_idx=a_tr, end_idx=b_tr,
-                        entry_mode="taker", events_override=evs, max_entries_per_bar=len(COINS),
-                    )
-                    s = summarize_trades(tr, port_cap=VIRTUAL_CAPITAL_USD)
-                    s["spec_index"] = sidx
-                    train_summaries.append(s)
-                best_idx = rank_train_runs(train_summaries)
-                sel_spec = specs[best_idx]
-
-                # OOS pooled portfolio
-                evs_te = merge_event_lists([ev_cache[(kind, best_idx, tf_min, c)] for c in COINS], a_te, b_te)
-                tr_pool, _ = run_portfolio_backtest(
+        fold_out = []
+        pooled_oos_trades = []
+        per_coin_oos_trades = {c: [] for c in COINS}
+        for f in folds:
+            a_tr, b_tr = bisect.bisect_left(t_1m, f["train_start_ms"]), bisect.bisect_left(t_1m, f["train_end_ms"])
+            a_te, b_te = bisect.bisect_left(t_1m, f["test_start_ms"]), bisect.bisect_left(t_1m, f["test_end_ms"])
+            train_summaries = []
+            for sidx, spec in enumerate(specs):
+                evs = merge_event_lists([ev_cache[(kind, sidx, tf_min, c)] for c in COINS], a_tr, b_tr)
+                tr, _ = run_portfolio_backtest(
                     cd, {}, {}, {}, {}, BACKTEST_COST_MODEL, port_pool,
-                    exit_cfg=make_exit_cfg(sel_spec), start_idx=a_te, end_idx=b_te,
-                    entry_mode="taker", events_override=evs_te, max_entries_per_bar=len(COINS),
+                    exit_cfg=make_exit_cfg(spec), start_idx=a_tr, end_idx=b_tr,
+                    entry_mode="taker", events_override=evs, max_entries_per_bar=len(COINS),
                 )
-                pooled_oos_trades.extend(tr_pool)
-                fold_m = oos_metrics_from_trades(tr_pool)
+                s = summarize_trades(tr, port_cap=VIRTUAL_CAPITAL_USD)
+                s["spec_index"] = sidx
+                train_summaries.append(s)
+            best_idx = rank_train_runs(train_summaries)
+            sel_spec = specs[best_idx]
 
-                # OOS per-coin standalone (no cross-coin slot competition)
-                fold_coin_m = {}
-                for c in COINS:
-                    evs_c = merge_event_lists([ev_cache[(kind, best_idx, tf_min, c)]], a_te, b_te)
-                    tr_c, _ = run_portfolio_backtest(
-                        cd, {}, {}, {}, {}, BACKTEST_COST_MODEL, make_port_cfg([c], 1),
-                        exit_cfg=make_exit_cfg(sel_spec), start_idx=a_te, end_idx=b_te,
-                        entry_mode="taker", events_override=evs_c, max_entries_per_bar=1,
-                    )
-                    per_coin_oos_trades[c].extend(tr_c)
-                    cm = oos_metrics_from_trades(tr_c)
-                    fold_coin_m[c] = {"trade_count": cm["trade_count"], "net_pnl": cm["net_pnl"], "expectancy_usd": cm["expectancy_usd"]}
+            # OOS pooled portfolio
+            evs_te = merge_event_lists([ev_cache[(kind, best_idx, tf_min, c)] for c in COINS], a_te, b_te)
+            tr_pool, _ = run_portfolio_backtest(
+                cd, {}, {}, {}, {}, BACKTEST_COST_MODEL, port_pool,
+                exit_cfg=make_exit_cfg(sel_spec), start_idx=a_te, end_idx=b_te,
+                entry_mode="taker", events_override=evs_te, max_entries_per_bar=len(COINS),
+            )
+            pooled_oos_trades.extend(tr_pool)
+            fold_m = oos_metrics_from_trades(tr_pool)
 
-                fold_out.append({
-                    "fold": f["fold"],
-                    "train_start_iso": iso_ms(f["train_start_ms"]), "train_end_iso": iso_ms(f["train_end_ms"]),
-                    "test_start_iso": iso_ms(f["test_start_ms"]), "test_end_iso": iso_ms(f["test_end_ms"]),
-                    "test_days": round((f["test_end_ms"] - f["test_start_ms"]) / DAY_MS, 2),
-                    "selected_spec": sel_spec,
-                    "selected_spec_index": best_idx,
-                    "oos": fold_m,
-                    "oos_by_coin": fold_coin_m,
-                })
+            # OOS per-coin standalone (no cross-coin slot competition)
+            fold_coin_m = {}
+            for c in COINS:
+                evs_c = merge_event_lists([ev_cache[(kind, best_idx, tf_min, c)]], a_te, b_te)
+                tr_c, _ = run_portfolio_backtest(
+                    cd, {}, {}, {}, {}, BACKTEST_COST_MODEL, make_port_cfg([c], 1),
+                    exit_cfg=make_exit_cfg(sel_spec), start_idx=a_te, end_idx=b_te,
+                    entry_mode="taker", events_override=evs_c, max_entries_per_bar=1,
+                )
+                per_coin_oos_trades[c].extend(tr_c)
+                cm = oos_metrics_from_trades(tr_c)
+                fold_coin_m[c] = {"trade_count": cm["trade_count"], "net_pnl": cm["net_pnl"], "expectancy_usd": cm["expectancy_usd"]}
 
-            pooled_metrics = oos_metrics_from_trades(pooled_oos_trades)
-            by_coin_metrics = {c: oos_metrics_from_trades(per_coin_oos_trades[c]) for c in COINS}
-            cells.append({
-                "kind": kind,
-                "tf_min": tf_min,
-                "interval": interval_for(tf_min),
-                "label": f"{kind} {interval_for(tf_min)} BTC/ETH/SOL",
-                "pooled_oos": pooled_metrics,
-                "by_coin_oos": by_coin_metrics,
-                "folds": fold_out,
+            fold_out.append({
+                "fold": f["fold"],
+                "train_start_iso": iso_ms(f["train_start_ms"]), "train_end_iso": iso_ms(f["train_end_ms"]),
+                "test_start_iso": iso_ms(f["test_start_ms"]), "test_end_iso": iso_ms(f["test_end_ms"]),
+                "test_days": round((f["test_end_ms"] - f["test_start_ms"]) / DAY_MS, 2),
+                "selected_spec": sel_spec,
+                "selected_spec_index": best_idx,
+                "oos": fold_m,
+                "oos_by_coin": fold_coin_m,
             })
-            if progress:
-                print(f"[htf-wf] {kind} {interval_for(tf_min)}: pooled OOS N={pooled_metrics['trade_count']} net=${pooled_metrics['net_pnl']:+.2f} exp=${pooled_metrics['expectancy_usd'] if pooled_metrics['expectancy_usd'] is not None else float('nan'):+.4f}/tr ({pooled_metrics['flag']})", flush=True)
+
+        pooled_metrics = oos_metrics_from_trades(pooled_oos_trades)
+        by_coin_metrics = {c: oos_metrics_from_trades(per_coin_oos_trades[c]) for c in COINS}
+        cells.append({
+            "kind": kind,
+            "tf_min": tf_min,
+            "interval": interval_for(tf_min),
+            "label": f"{kind} {interval_for(tf_min)} BTC/ETH/SOL",
+            "pooled_oos": pooled_metrics,
+            "by_coin_oos": by_coin_metrics,
+            "folds": fold_out,
+        })
+        if progress:
+            print(f"[htf-wf] {kind} {interval_for(tf_min)}: pooled OOS N={pooled_metrics['trade_count']} net=${pooled_metrics['net_pnl']:+.2f} exp=${pooled_metrics['expectancy_usd'] if pooled_metrics['expectancy_usd'] is not None else float('nan'):+.4f}/tr ({pooled_metrics['flag']})", flush=True)
 
     report = {
         "report": "htf_walkforward_oos",
@@ -383,6 +388,8 @@ def run_htf_walkforward(cache_dir=None, first_train_start_ms=DEFAULT_FIRST_TRAIN
         "coins": list(COINS),
         "kinds": list(KINDS),
         "timeframes": [interval_for(t) for t in TF_MINUTES],
+        "dropped_candidate_cells": [list(x) for x in sorted(DROPPED_CANDIDATE_CELLS)],
+        "cells_note": "Cells exclude DROPPED_CANDIDATE_CELLS (vol_breakout 15m dropped by user 2026-12-30).",
         "frozen_oos_window_excluded": {
             "start_iso": iso_ms(FREEZE_OOS_START_MS),
             "rule": "All 1m bars and funding hours >= 2026-11-25T00:00:00Z dropped before resampling/signals; frozen OOS window never simulated.",

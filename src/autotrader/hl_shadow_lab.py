@@ -33,6 +33,13 @@ BN_TAKER_FEE = 0.0005
 BN_SLIP_BPS = 1.0
 MAKER_PEN = 0.5 / 10000.0
 
+# Sleeves disabled by user decision (2026-12-30); cannot be re-enabled via config enabled=True.
+DISABLED_SHADOW_SLEEVE_IDS = frozenset({"degen_momentum", "trend_flip_1h"})
+
+
+def is_shadow_sleeve_enabled(sl):
+    return bool((sl or {}).get("enabled", True)) and (sl or {}).get("id") not in DISABLED_SHADOW_SLEEVE_IDS
+
 SCHEMA_SHADOW = """
 CREATE TABLE IF NOT EXISTS hl_shadow_positions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -520,6 +527,8 @@ def all_shadow_sleeves(hl_cfg):
         if ps.get("id") not in seen:
             base.append(ps)
             seen.add(ps["id"])
+    for s in base:
+        s["enabled"] = is_shadow_sleeve_enabled(s)
     return base
 
 
@@ -639,6 +648,8 @@ def shadow_tick(conn):
     book_cache = {}
 
     for sl in sleeves:
+        if not sl.get("enabled", True):
+            continue
         sid = sl["id"]
         max_pos = int(sl.get("max_positions", 3) or 3)
         if sl.get("kind") == "funding_p90_short":
@@ -922,6 +933,7 @@ def build_shadow_summary(conn):
         out_sleeves.append({
             "id": sid,
             "label": sl.get("label", sid),
+            "enabled": bool(sl.get("enabled", True)),
             "style": sl.get("style", "trend"),
             "realized_pnl": round(real, 4),
             "upnl": round(upnl, 4),
