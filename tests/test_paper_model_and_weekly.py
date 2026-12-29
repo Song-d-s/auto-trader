@@ -214,7 +214,10 @@ class TestPaperFeeFundingAndEntry(unittest.TestCase):
             self.assertAlmostEqual(marks["BTC"], 50000.0)
 
     def test_strategy_configs_untouched_in_config_json(self):
-        cfg_path = Path(__file__).resolve().parent.parent / "config.json"
+        root = Path(__file__).resolve().parent.parent
+        cfg_path = root / "config.json"
+        if not cfg_path.exists():
+            cfg_path = root / "config.example.json"
         raw = json.loads(cfg_path.read_text())
         # Signal configs of paper venues still original (we only changed execution model code)
         for vid, vc in (raw.get("perp_venues") or {}).items():
@@ -399,10 +402,12 @@ class TestDisabledPaperVenuesAndCli(unittest.TestCase):
              }), \
              mock.patch("autotrader.hl_funding_p90.default_public_funding_fetcher"), \
              mock.patch("autotrader.venue_paper.perform_venue_action", return_value={"ok": True}) as pa:
+            import contextlib, io
             with mock.patch.object(Path, "write_text", return_value=10), \
-                 mock.patch.object(Path, "mkdir", return_value=None):
+                 mock.patch.object(Path, "mkdir", return_value=None), \
+                 contextlib.redirect_stdout(io.StringIO()):
                 rc1 = cli.main(["funding-p90-report"])
-            rc2 = cli.main(["venue-paper-action", "dydx", "toggle-off"])
+                rc2 = cli.main(["venue-paper-action", "dydx", "toggle-off"])
         self.assertEqual(rc1, 0)
         self.assertEqual(rc2, 0)
         pa.assert_called_once()

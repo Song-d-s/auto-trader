@@ -1,5 +1,6 @@
 # AutoTrader — Polymarket & Hyperliquid Trading Bot for macOS (SwiftUI Menu Bar App)
 
+[![CI](https://github.com/eggy-e4e/auto-trader/actions/workflows/ci.yml/badge.svg)](https://github.com/eggy-e4e/auto-trader/actions/workflows/ci.yml)
 [![Platform: macOS 14+](https://img.shields.io/badge/platform-macOS%2014%2B-blue.svg)](https://github.com/eggy-e4e/auto-trader)
 [![SwiftUI](https://img.shields.io/badge/UI-SwiftUI%20%2B%20AppKit-orange.svg)](https://github.com/eggy-e4e/auto-trader)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-blue.svg)](https://github.com/eggy-e4e/auto-trader)
