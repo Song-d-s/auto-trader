@@ -4,8 +4,10 @@ Uses public market data via VenueAdapter instances and simulates fills locally
 with explicit taker/maker fee and slippage assumptions. Never signs or sends a
 real exchange order. One net position per (venue, coin).
 """
+import json
 import signal
 import time
+import urllib.request
 
 from . import storage
 from .config import load_config
@@ -27,7 +29,9 @@ CREATE TABLE IF NOT EXISTS venue_paper_positions (
     margin_usd REAL NOT NULL,
     risk_usd REAL NOT NULL,
     open_ts_ms INTEGER NOT NULL,
-    mandate TEXT
+    mandate TEXT,
+    funding_paid REAL NOT NULL DEFAULT 0,
+    last_funding_ts_ms INTEGER
 );
 CREATE TABLE IF NOT EXISTS venue_paper_closed (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -40,13 +44,42 @@ CREATE TABLE IF NOT EXISTS venue_paper_closed (
     pnl REAL NOT NULL,
     reason TEXT NOT NULL,
     open_ts_ms INTEGER,
-    close_ts_ms INTEGER NOT NULL
+    close_ts_ms INTEGER NOT NULL,
+    fees_paid REAL,
+    funding_paid REAL NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_vpp_venue ON venue_paper_positions(venue);
 CREATE INDEX IF NOT EXISTS idx_vpc_venue ON venue_paper_closed(venue);
 """
 
 DEFAULT_SIGNAL = {"kind": "ema_state", "tf_min": 15, "params": {"fast": 9, "slow": 21, "min_adx": 20}}
+HOUR_MS = 3_600_000
+HL_MAINNET_INFO_URL = "https://api.hyperliquid.xyz/info"
+DEFAULT_ENTRY_WINDOW_MS = 90_000
+_FUND_FETCH_TS = {}
+
+
+def default_hl_funding_fetcher(coin, start_ms, end_ms):
+    """Read-only public HL mainnet fundingHistory -> sorted [(time_ms, fundingRate)]."""
+    out = []
+    cur = int(start_ms)
+    end_ms = int(end_ms)
+    while cur <= end_ms:
+        payload = json.dumps({"type": "fundingHistory", "coin": coin, "startTime": cur, "endTime": end_ms}).encode("utf-8")
+        req = urllib.request.Request(HL_MAINNET_INFO_URL, data=payload, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            rows = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(rows, list) or not rows:
+            break
+        out.extend((int(r["time"]), float(r["fundingRate"])) for r in rows)
+        if len(rows) < 500:
+            break
+        last_t = max(int(r["time"]) for r in rows)
+        if last_t <= cur:
+            break
+        cur = last_t + 1
+    out.sort(key=lambda x: x[0])
+    return out
 
 
 def default_venue_cfg(venue_id):
@@ -88,6 +121,16 @@ def venue_cfg(venue_id, full_cfg=None):
 
 def ensure_tables(conn):
     conn.executescript(SCHEMA_SQL)
+    pos_cols = {r[1] for r in conn.execute("PRAGMA table_info(venue_paper_positions)").fetchall()}
+    if "funding_paid" not in pos_cols:
+        conn.execute("ALTER TABLE venue_paper_positions ADD COLUMN funding_paid REAL NOT NULL DEFAULT 0")
+    if "last_funding_ts_ms" not in pos_cols:
+        conn.execute("ALTER TABLE venue_paper_positions ADD COLUMN last_funding_ts_ms INTEGER")
+    cl_cols = {r[1] for r in conn.execute("PRAGMA table_info(venue_paper_closed)").fetchall()}
+    if "fees_paid" not in cl_cols:
+        conn.execute("ALTER TABLE venue_paper_closed ADD COLUMN fees_paid REAL")
+    if "funding_paid" not in cl_cols:
+        conn.execute("ALTER TABLE venue_paper_closed ADD COLUMN funding_paid REAL NOT NULL DEFAULT 0")
     conn.commit()
 
 
@@ -99,10 +142,18 @@ def exit_slip_price(side, px, slip_bps):
     return px * (1.0 - slip_bps / 10000.0) if side == "BUY" else px * (1.0 + slip_bps / 10000.0)
 
 
-def trade_pnl(side, size, entry_eff, exit_eff, fee_bps_total):
+def trade_pnl(side, size, entry_eff, exit_eff, entry_fee_bps, exit_fee_bps=None):
+    """Return (pnl_before_funding, total_fees).
+
+    With exit_fee_bps supplied: taker entry_fee_bps on entry leg, exit_fee_bps on exit leg.
+    With exit_fee_bps omitted: legacy single blended rate (kept for legacy closed rows).
+    """
     sgn = 1.0 if side == "BUY" else -1.0
     gross = sgn * (exit_eff - entry_eff) * size
-    fees = (entry_eff + exit_eff) * size * (fee_bps_total / 10000.0) * 0.5
+    if exit_fee_bps is None:
+        fees = (entry_eff + exit_eff) * size * (entry_fee_bps / 10000.0) * 0.5
+    else:
+        fees = (entry_eff * (entry_fee_bps / 10000.0) + exit_eff * (exit_fee_bps / 10000.0)) * size
     return round(gross - fees, 6), round(fees, 6)
 
 
@@ -111,21 +162,67 @@ def position_upnl(side, size, entry_px, mark_px):
     return round(sgn * (mark_px - entry_px) * size, 4)
 
 
-def _close_row(conn, venue, row, exit_px_raw, reason, fee_bps, slip_bps, now_ms):
+def _accrue_open_funding(conn, rows, now_ms, fetcher=None, throttle_ms=120_000):
+    """Accrue settled HL hourly funding up to the last completed hour boundary.
+
+    Returns {position_id: (funding_paid_total, last_funding_ts_ms)}. Positive funding_paid =
+    cost paid (BUY pays positive rate, SELL receives it); negative = net funding received.
+    On fetch failure, advances nothing so no hour is skipped.
+    """
+    out = {}
+    if not rows:
+        return out
+    fetcher = fetcher or default_hl_funding_fetcher
+    target_hr = (int(now_ms) // HOUR_MS) * HOUR_MS
+    for r in rows:
+        f_paid = float(r["funding_paid"] or 0.0)
+        last_ft = int(r["last_funding_ts_ms"] or r["open_ts_ms"])
+        if last_ft >= target_hr:
+            out[r["id"]] = (f_paid, last_ft)
+            continue
+        ent_ts = _FUND_FETCH_TS.get(r["id"], 0)
+        if now_ms - ent_ts < throttle_ms and ent_ts > 0:
+            out[r["id"]] = (f_paid, last_ft)
+            continue
+        try:
+            evs = fetcher(r["coin"], last_ft, now_ms)
+            fund_add = 0.0
+            sgn = 1.0 if r["side"] == "BUY" else -1.0
+            for ft, rate in evs or []:
+                if last_ft < int(ft) <= target_hr:
+                    fund_add += sgn * float(rate) * float(r["size"]) * float(r["entry_price"])
+            new_last = target_hr
+            f_paid = round(f_paid + fund_add, 8)
+            conn.execute(
+                "UPDATE venue_paper_positions SET funding_paid=?, last_funding_ts_ms=? WHERE id=?",
+                (f_paid, new_last, r["id"]),
+            )
+            _FUND_FETCH_TS[r["id"]] = now_ms
+            out[r["id"]] = (f_paid, new_last)
+        except Exception as e:
+            log_signal(conn, f"venue_paper_funding", r["coin"], "VP_FUND_ERR", f"{r['id']}", f"{type(e).__name__}: {str(e)[:80]}")
+            out[r["id"]] = (f_paid, last_ft)
+    return out
+
+
+def _close_row(conn, venue, row, exit_px_raw, reason, fee_taker_bps, fee_maker_bps, slip_bps, now_ms, funding_paid=0.0):
     side = row["side"]
     exit_eff = exit_slip_price(side, exit_px_raw, slip_bps if reason != "take_profit" else 0.0)
     entry_eff = row["entry_price"]
-    pnl, fees = trade_pnl(side, row["size"], entry_eff, exit_eff, fee_bps)
+    exit_fee_bps = fee_maker_bps if reason == "take_profit" else fee_taker_bps
+    pnl_after_fees, fees = trade_pnl(side, row["size"], entry_eff, exit_eff, fee_taker_bps, exit_fee_bps)
+    funding_paid = round(float(funding_paid or 0.0), 6)
+    pnl = round(pnl_after_fees - funding_paid, 6)
     conn.execute("DELETE FROM venue_paper_positions WHERE id=?", (row["id"],))
     conn.execute(
-        "INSERT INTO venue_paper_closed(venue, coin, side, size, entry_price, exit_price, pnl, reason, open_ts_ms, close_ts_ms) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?)",
-        (venue, row["coin"], side, row["size"], round(entry_eff, 8), round(exit_eff, 8), pnl, reason, row["open_ts_ms"], now_ms),
+        "INSERT INTO venue_paper_closed(venue, coin, side, size, entry_price, exit_price, pnl, reason, open_ts_ms, close_ts_ms, fees_paid, funding_paid) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+        (venue, row["coin"], side, row["size"], round(entry_eff, 8), round(exit_eff, 8), pnl, reason, row["open_ts_ms"], now_ms, round(fees, 6), funding_paid),
     )
     kv_set(conn, f"vp_cd_{venue}_{row['coin']}", str(now_ms))
     log_signal(
         conn, f"{venue}_paper", row["coin"], "VP_CLOSE", reason,
-        f"{side} {row['size']:.6g} exit={exit_eff:.6g} pnl=${pnl:+.4f} fees=${fees:.4f}",
+        f"{side} {row['size']:.6g} exit={exit_eff:.6g} pnl=${pnl:+.4f} fees=${fees:.4f} funding_paid=${funding_paid:+.4f}",
     )
     return pnl
 
@@ -146,9 +243,9 @@ def _open_position(conn, venue, coin, side, mark, sl_frac, cfg, now_ms, label):
     margin_usd = notional / lev
     size = notional / entry_eff
     cur = conn.execute(
-        "INSERT INTO venue_paper_positions(venue, coin, side, size, entry_price, sl_price, tp_price, leverage, margin_usd, risk_usd, open_ts_ms, mandate) "
-        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-        (venue, coin, side, size, entry_eff, sl_px, tp_px, lev, margin_usd, risk_usd, now_ms, label),
+        "INSERT INTO venue_paper_positions(venue, coin, side, size, entry_price, sl_price, tp_price, leverage, margin_usd, risk_usd, open_ts_ms, mandate, funding_paid, last_funding_ts_ms) "
+        "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,0,?)",
+        (venue, coin, side, size, entry_eff, sl_px, tp_px, lev, margin_usd, risk_usd, now_ms, label, now_ms),
     )
     log_signal(
         conn, f"{venue}_paper", coin, "VP_OPEN", label,
@@ -157,15 +254,34 @@ def _open_position(conn, venue, coin, side, mark, sl_frac, cfg, now_ms, label):
     return cur.lastrowid
 
 
-def _marks_safe(adapter, fallback):
+def _marks_safe(adapter, fallback, extra_coins=None):
+    coins = set(extra_coins or [])
+    for item in fallback or []:
+        try:
+            c = item["coin"] if not isinstance(item, str) else item
+        except Exception:
+            continue
+        if c:
+            coins.add(c)
     try:
-        m = adapter.mids()
+        bm = getattr(adapter, "book_mids", None)
+        if callable(bm) and coins:
+            m = bm(sorted(coins))
+        else:
+            m = adapter.mids()
         return {k: float(v) for k, v in (m or {}).items() if v}, None
     except Exception as e:
         return {}, f"{type(e).__name__}: {str(e)[:100]}"
 
 
-def tick_venue_paper(conn, venue_id, full_cfg=None, adapter=None, now_ms=None):
+def entry_window_open(now_ms, close_ms, tf_min, entry_window_ms=DEFAULT_ENTRY_WINDOW_MS):
+    """True only inside [close_ms, close_ms + min(tf_ms, entry_window_ms)] (no mid-bar stale entries)."""
+    span_ms = int(tf_min) * 60_000
+    win = min(span_ms, int(entry_window_ms or DEFAULT_ENTRY_WINDOW_MS))
+    return close_ms <= int(now_ms) <= close_ms + win
+
+
+def tick_venue_paper(conn, venue_id, full_cfg=None, adapter=None, now_ms=None, funding_fetcher=None):
     full_cfg = full_cfg if full_cfg is not None else load_config()
     cfg = venue_cfg(venue_id, full_cfg)
     assert_paper_only(cfg)
@@ -175,7 +291,9 @@ def tick_venue_paper(conn, venue_id, full_cfg=None, adapter=None, now_ms=None):
     running = cfg.get("enabled", True) and kv_get(conn, f"vp_running_{venue_id}", "1") == "1"
 
     open_rows = conn.execute("SELECT * FROM venue_paper_positions WHERE venue=?", (venue_id,)).fetchall()
-    marks, m_err = _marks_safe(adapter, open_rows)
+    coins_cfg = cfg.get("coins") or adapter.default_coins()
+    marks, m_err = _marks_safe(adapter, open_rows, extra_coins=coins_cfg if running else None)
+    fund_map = _accrue_open_funding(conn, open_rows, now_ms, fetcher=funding_fetcher)
 
     fee_taker = float(cfg.get("taker_fee_bps", 5.0))
     fee_maker = float(cfg.get("maker_fee_bps", 2.0))
@@ -187,22 +305,22 @@ def tick_venue_paper(conn, venue_id, full_cfg=None, adapter=None, now_ms=None):
         mark = marks.get(coin)
         if not mark or mark <= 0:
             continue
+        f_paid = fund_map.get(row["id"], (float(row["funding_paid"] or 0.0), 0))[0]
         side = row["side"]
         reason = None
         exit_px = None
-        fee_bps = fee_taker
         if side == "BUY":
             if mark <= row["sl_price"]:
                 reason, exit_px = "stop_loss", row["sl_price"]
             elif mark >= row["tp_price"]:
-                reason, exit_px, fee_bps = "take_profit", row["tp_price"], fee_maker
+                reason, exit_px = "take_profit", row["tp_price"]
         else:
             if mark >= row["sl_price"]:
                 reason, exit_px = "stop_loss", row["sl_price"]
             elif mark <= row["tp_price"]:
-                reason, exit_px, fee_bps = "take_profit", row["tp_price"], fee_maker
+                reason, exit_px = "take_profit", row["tp_price"]
         if reason:
-            _close_row(conn, venue_id, row, exit_px, reason, fee_bps, slip, now_ms)
+            _close_row(conn, venue_id, row, exit_px, reason, fee_taker, fee_maker, slip, now_ms, funding_paid=f_paid)
             closed_now += 1
     conn.commit()
 
@@ -214,9 +332,10 @@ def tick_venue_paper(conn, venue_id, full_cfg=None, adapter=None, now_ms=None):
     tf_min = int(sig_cfg.get("tf_min", 15))
     kind = sig_cfg.get("kind", "ema_cross")
     params = sig_cfg.get("params") or {}
-    coins = cfg.get("coins") or adapter.default_coins()
+    coins = coins_cfg
     max_pos = int(cfg.get("max_positions", 4))
     cd_ms = int(float(cfg.get("cooldown_min", 20)) * 60_000)
+    entry_win_ms = int(cfg.get("entry_window_ms", DEFAULT_ENTRY_WINDOW_MS) or DEFAULT_ENTRY_WINDOW_MS)
 
     open_after_sl = {r["coin"]: r for r in conn.execute("SELECT * FROM venue_paper_positions WHERE venue=?", (venue_id,)).fetchall()}
     cur_open = len(open_after_sl)
@@ -235,6 +354,7 @@ def tick_venue_paper(conn, venue_id, full_cfg=None, adapter=None, now_ms=None):
             dirs, atr_tf = compute_signal_series(tf, kind, params)
             i = len(dirs) - 1
             sdir = dirs[i]
+            sct = int(tf["close_t"][i])
         except Exception as e:
             print(f"[{venue_id}] signal {coin} error: {type(e).__name__}: {str(e)[:100]}", flush=True)
             continue
@@ -243,12 +363,17 @@ def tick_venue_paper(conn, venue_id, full_cfg=None, adapter=None, now_ms=None):
         if row is not None:
             pos_dir = 1 if row["side"] == "BUY" else -1
             if cfg.get("exit_flip", False) and sdir == -pos_dir and sdir != 0:
-                _close_row(conn, venue_id, row, mark, "exit_flip", fee_taker, slip, now_ms)
+                f_paid = fund_map.get(row["id"], (float(row["funding_paid"] or 0.0), 0))[0]
+                _close_row(conn, venue_id, row, mark, "exit_flip", fee_taker, fee_maker, slip, now_ms, funding_paid=f_paid)
                 open_after_sl.pop(coin, None)
                 cur_open -= 1
                 used_margin -= row["margin_usd"]
             continue
 
+        if not entry_window_open(now_ms, sct, tf_min, entry_win_ms):
+            continue
+        if sct <= int(kv_get(conn, f"vp_lastsig_{venue_id}_{coin}", "0") or "0"):
+            continue
         if cur_open >= max_pos or not direction_allows(sdir, cfg.get("direction", "both")):
             continue
         last_cd = float(kv_get(conn, f"vp_cd_{venue_id}_{coin}", "0") or "0")
@@ -261,6 +386,7 @@ def tick_venue_paper(conn, venue_id, full_cfg=None, adapter=None, now_ms=None):
             continue
         pid = _open_position(conn, venue_id, coin, side, mark, sl_frac, cfg, now_ms, f"{kind} {tf_min}m")
         if pid is not None:
+            kv_set(conn, f"vp_lastsig_{venue_id}_{coin}", str(sct))
             opened += 1
             cur_open += 1
             used_margin += margin_est
@@ -287,16 +413,20 @@ def build_venue_snapshot(conn, venue_id, full_cfg=None, adapter=None):
     pos_out = []
     upnl_sum = 0.0
     margin_sum = 0.0
+    fund_open_sum = 0.0
     for r in positions:
         m = marks.get(r["coin"]) or r["entry_price"]
         up = position_upnl(r["side"], r["size"], r["entry_price"], m)
+        f_p = float(r["funding_paid"] or 0.0)
         upnl_sum += up
+        fund_open_sum += f_p
         margin_sum += r["margin_usd"]
         lev = r["leverage"]
         roe = (m - r["entry_price"]) / r["entry_price"] * (1 if r["side"] == "BUY" else -1) * lev * 100.0 if r["entry_price"] else 0.0
         pos_out.append({
             "id": r["id"], "coin": r["coin"], "side": r["side"], "size": r["size"],
             "entry_price": r["entry_price"], "mark_price": m, "upnl": round(up, 4),
+            "funding_paid": round(f_p, 6),
             "roe_pct": round(roe, 2), "sl_price": r["sl_price"], "tp_price": r["tp_price"],
             "sl_pct": round(-abs(r["entry_price"] - r["sl_price"]) / r["entry_price"] * 100, 2),
             "tp_pct": round(abs(r["tp_price"] - r["entry_price"]) / r["entry_price"] * 100, 2),
@@ -314,7 +444,7 @@ def build_venue_snapshot(conn, venue_id, full_cfg=None, adapter=None):
         })
 
     base_cap = float(cfg.get("virtual_capital_usd", 1000.0))
-    eq = base_cap + realized + upnl_sum
+    eq = base_cap + realized + upnl_sum - fund_open_sum
     running = bool(cfg.get("enabled", True)) and kv_get(conn, f"vp_running_{venue_id}", "1") == "1"
     sig = cfg.get("signal") or DEFAULT_SIGNAL
     return {
@@ -325,7 +455,8 @@ def build_venue_snapshot(conn, venue_id, full_cfg=None, adapter=None):
         "equity": round(eq, 2),
         "base_capital": round(base_cap, 2),
         "realized_pnl": round(realized, 4),
-        "unrealized_pnl": round(upnl_sum, 4),
+        "unrealized_pnl": round(upnl_sum - fund_open_sum, 4),
+        "funding_paid_open": round(fund_open_sum, 6),
         "free_usdc": round(max(0.0, eq - margin_sum), 2),
         "margin_used": round(margin_sum, 2),
         "open_count": len(pos_out),
@@ -352,9 +483,11 @@ def perform_venue_action(conn, venue_id, action):
     if action in ("toggle-off", "flatten"):
         marks, _ = _marks_safe(adapter, [])
         rows = conn.execute("SELECT * FROM venue_paper_positions WHERE venue=?", (venue_id,)).fetchall()
+        fmap = _accrue_open_funding(conn, rows, now_ms, throttle_ms=0)
         for r in rows:
             exit_px = marks.get(r["coin"]) or r["entry_price"]
-            _close_row(conn, venue_id, r, exit_px, "manual_stop", float(cfg.get("taker_fee_bps", 5.0)), float(cfg.get("slip_bps", 2.0)), now_ms)
+            f_p = fmap.get(r["id"], (float(r["funding_paid"] or 0.0), 0))[0]
+            _close_row(conn, venue_id, r, exit_px, "manual_stop", float(cfg.get("taker_fee_bps", 5.0)), float(cfg.get("maker_fee_bps", 2.0)), float(cfg.get("slip_bps", 2.0)), now_ms, funding_paid=f_p)
         if action == "toggle-off":
             kv_set(conn, f"vp_running_{venue_id}", "0")
         log_signal(conn, f"{venue_id}_paper", venue_id, "VP_TOGGLE", action, f"closed {len(rows)} paper positions")

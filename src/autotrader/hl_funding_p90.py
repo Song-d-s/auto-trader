@@ -8,7 +8,11 @@ Rule:
 - Exit: current 8h-equivalent rate drops below the 30d median or turns negative.
 - Risk 0.25% of sleeve equity per position, leverage capped at 3x, existing SL logic.
 """
+import json
 import math
+import time
+import urllib.request
+from datetime import datetime, timezone
 
 FUNDING_P90_COINS = ("BTC", "ETH", "SOL")
 FUNDING_P90_SLEEVE_ID = "funding_p90_short"
@@ -159,4 +163,160 @@ def fetch_hourly_funding_map(info, coin, now_ms, lookback_days=31, chunk_ms=15 *
         if sleep_s:
             time.sleep(sleep_s)
         cur = cend + 1
+    return out
+
+
+DAY_MS = 86_400_000
+FUNDING_P90_TRACK_DAYS = 14
+FUNDING_P90_TRACK_START_KV = "hl_sh_p90_tracking_start_ms"
+# First shadow tick of Funding P90 in the restarted live daemon: 2026-12-29T18:55:55Z (log [01:55:55] local UTC+7).
+FUNDING_P90_LIVE_START_MS = int(datetime(2026, 12, 29, 18, 55, 55, tzinfo=timezone.utc).timestamp() * 1000)
+
+
+def _ms_iso(ms):
+    return datetime.fromtimestamp(int(ms) / 1000.0, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _iso_ms(s):
+    if not s:
+        return None
+    try:
+        return int(datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp() * 1000)
+    except Exception:
+        return None
+
+
+def ensure_funding_p90_tracking_window(conn):
+    """Persist once and return (start_ms, end_ms) of the 14-day Funding P90 observation window."""
+    from . import storage
+    raw = storage.kv_get(conn, FUNDING_P90_TRACK_START_KV, "")
+    if raw:
+        start_ms = int(float(raw))
+    else:
+        start_ms = FUNDING_P90_LIVE_START_MS
+        storage.kv_set(conn, FUNDING_P90_TRACK_START_KV, str(start_ms))
+        conn.commit()
+    end_ms = start_ms + FUNDING_P90_TRACK_DAYS * DAY_MS
+    return start_ms, end_ms
+
+
+def funding_p90_summarize(closed_rows, open_rows, start_ms, end_ms, now_ms=None, funding_events_by_coin=None):
+    """Pure summary for closed trades closed within [start_ms, end_ms) plus open exposure at end.
+
+    net_usd / expectancy use hl_shadow_positions.pnl (already net of fees and funding).
+    funding_paid > 0 is funding cost paid by the sleeve; < 0 is net received.
+    Gross collected vs paid: from hourly events when funding_events_by_coin is supplied,
+    else per-position cumulative net sign fallback (labeled in funding_split_basis).
+    """
+    now_ms = int(now_ms if now_ms is not None else end_ms)
+    sel = []
+    for r in closed_rows:
+        cm = _iso_ms(r["closed_at"]) if r["closed_at"] else None
+        if cm is None:
+            try:
+                cm = int(r["close_ts_ms"]) if r["close_ts_ms"] is not None else None
+            except (KeyError, IndexError):
+                cm = None
+        if cm is None or not (int(start_ms) <= cm < int(end_ms)):
+            continue
+        sel.append((cm, r))
+    sel.sort(key=lambda x: x[0])
+    rows = [r for _, r in sel]
+    n = len(rows)
+    nets = [float(r["pnl"] or 0.0) for r in rows]
+    net_usd = sum(nets)
+    exp_usd = net_usd / n if n else None
+    rs = [float(r["pnl"] or 0.0) / float(r["risk_usd"]) for r in rows if float(r["risk_usd"] or 0.0) > 0]
+    exp_r = sum(rs) / len(rs) if rs else None
+    fees = sum(float(r["fees"] or 0.0) for r in rows)
+
+    collected = 0.0
+    paid = 0.0
+    if funding_events_by_coin is not None:
+        split_basis = "hourly_event_gross (HL fundingHistory over (open_ts_ms, close_ts_ms])"
+        for r in rows:
+            evs = (funding_events_by_coin.get(r["coin"]) or [])
+            cm = _iso_ms(r["closed_at"]) or int(r.get("close_ts_ms") or 0)
+            sgn = 1.0 if r["side"] == "BUY" else -1.0
+            notional = float(r["size"]) * float(r["entry_price"])
+            for ft, rate in evs:
+                if int(r["open_ts_ms"]) < int(ft) <= cm:
+                    amt_paid = sgn * float(rate) * notional
+                    if amt_paid > 0:
+                        paid += amt_paid
+                    else:
+                        collected += -amt_paid
+    else:
+        split_basis = "per_position_net_sign_fallback (gross hourly split needs funding_events_by_coin)"
+        for r in rows:
+            fp = float(r["funding_paid"] or 0.0)
+            if fp > 0:
+                paid += fp
+            else:
+                collected += -fp
+
+    return {
+        "sleeve_id": FUNDING_P90_SLEEVE_ID,
+        "window_start_ms": int(start_ms), "window_end_ms": int(end_ms),
+        "window_start_iso": _ms_iso(start_ms), "window_end_iso": _ms_iso(end_ms),
+        "days": FUNDING_P90_TRACK_DAYS,
+        "is_complete": bool(now_ms >= int(end_ms)),
+        "now_iso": _ms_iso(now_ms),
+        "trade_count": n,
+        "net_usd": round(net_usd, 4),
+        "expectancy_usd": round(exp_usd, 4) if exp_usd is not None else None,
+        "expectancy_r": round(exp_r, 4) if exp_r is not None else None,
+        "fees_paid_usd": round(fees, 4),
+        "funding_collected_usd": round(collected, 4),
+        "funding_paid_usd": round(paid, 4),
+        "funding_net_paid_usd": round(paid - collected, 4),
+        "funding_split_basis": split_basis,
+        "closed_selection": "status=CLOSED with closed_at in [window_start_ms, window_end_ms)",
+        "open_count_in_window": len(open_rows),
+        "open_upnl_usd": round(sum(float(r["upnl"] or 0.0) for r in open_rows), 4),
+        "open_funding_net_paid_usd": round(sum(float(r["funding_paid"] or 0.0) for r in open_rows), 4),
+    }
+
+
+def funding_p90_report(conn, start_ms=None, end_ms=None, now_ms=None, funding_fetcher=None):
+    """Read-only DB (+ optional HL funding event fetcher) report for the 14-day Funding P90 window."""
+    from . import storage
+    if start_ms is None:
+        start_ms, tracked_end = ensure_funding_p90_tracking_window(conn)
+    else:
+        tracked_end = int(start_ms) + FUNDING_P90_TRACK_DAYS * DAY_MS
+    end_ms = int(end_ms) if end_ms is not None else tracked_end
+    now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    closed_rows = [dict(r) for r in conn.execute("SELECT * FROM hl_shadow_positions WHERE sleeve=? AND status='CLOSED'", (FUNDING_P90_SLEEVE_ID,)).fetchall()]
+    open_rows = [dict(r) for r in conn.execute("SELECT * FROM hl_shadow_positions WHERE sleeve=? AND status='OPEN'", (FUNDING_P90_SLEEVE_ID,)).fetchall()]
+    ev_map = None
+    if funding_fetcher is not None:
+        ev_map = {}
+        for coin in sorted({r["coin"] for r in closed_rows}):
+            ev_map[coin] = funding_fetcher(coin, start_ms, end_ms)
+    rep = funding_p90_summarize(closed_rows, open_rows, start_ms, end_ms, now_ms=now_ms, funding_events_by_coin=ev_map)
+    rep["stored_kv_start_ms"] = int(float(storage.kv_get(conn, FUNDING_P90_TRACK_START_KV, str(FUNDING_P90_LIVE_START_MS)) or FUNDING_P90_LIVE_START_MS))
+    return rep
+
+
+def default_public_funding_fetcher(coin, start_ms, end_ms):
+    """Read-only HL mainnet POST fundingHistory -> [(time_ms, rate)] (no Exchange objects)."""
+    out = []
+    cur = int(start_ms)
+    end_ms = int(end_ms)
+    while cur <= end_ms:
+        payload = json.dumps({"type": "fundingHistory", "coin": coin, "startTime": cur, "endTime": end_ms}).encode("utf-8")
+        req = urllib.request.Request("https://api.hyperliquid.xyz/info", data=payload, headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            rows = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(rows, list) or not rows:
+            break
+        out.extend((int(r["time"]), float(r["fundingRate"])) for r in rows)
+        if len(rows) < 500:
+            break
+        last_t = max(int(r["time"]) for r in rows)
+        if last_t <= cur:
+            break
+        cur = last_t + 1
+    out.sort(key=lambda x: x[0])
     return out

@@ -125,6 +125,7 @@ def main(argv=None):
     p_hw = sub.add_parser("hl-htf-walkforward")
     p_hw.add_argument("--out-dir", default="")
     sub.add_parser("hl-frozen-oos")
+    sub.add_parser("funding-p90-report")
     sub.add_parser("key-status")
     p_ks = sub.add_parser("key-set")
     p_ks.add_argument("key")
@@ -310,6 +311,28 @@ def main(argv=None):
             pm = r["pooled_portfolio"]
             print(f"    pooled: N={pm['trade_count']} net=${pm['net_pnl']:+.2f} sharpe={pm['sharpe_daily']} ({pm['flag']})")
         return 0
+    if args.cmd == "funding-p90-report":
+        import json
+        from datetime import datetime, timezone
+        from . import storage
+        from .config import DATA_DIR
+        from .hl_funding_p90 import default_public_funding_fetcher, funding_p90_report
+        conn = storage.connect()
+        try:
+            rep = funding_p90_report(conn, funding_fetcher=default_public_funding_fetcher)
+        finally:
+            conn.close()
+        out_dir = DATA_DIR / "reports"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        out_path = out_dir / f"funding_p90_report_{stamp}.json"
+        out_path.write_text(json.dumps(rep, indent=2), encoding="utf-8")
+        print(f"Window: {rep['window_start_iso']} -> {rep['window_end_iso']} (complete={rep['is_complete']})")
+        print(f"N={rep['trade_count']} net=${rep['net_usd']:+.4f} exp_usd={rep['expectancy_usd']} exp_R={rep['expectancy_r']} fees=${rep['fees_paid_usd']:.4f}")
+        print(f"Funding collected=${rep['funding_collected_usd']:.4f} paid=${rep['funding_paid_usd']:.4f} (net paid=${rep['funding_net_paid_usd']:.4f})")
+        print(f"Open positions={rep['open_count_in_window']} upnl=${rep['open_upnl_usd']:+.4f}")
+        print(f"Wrote {out_path}")
+        return 0
     if args.cmd == "perp-scorecard":
         import json
         from .perp_scorecard import build_scorecard, write_scorecard_reports
@@ -319,6 +342,9 @@ def main(argv=None):
             print(json.dumps(rep, ensure_ascii=False))
         else:
             print(f"Wrote {jp} and {mp}")
+            if rep.get("weekly_system"):
+                ws = rep["weekly_system"]
+                print(f"  Weekly system (7d): total net=${ws['total_net_usd']:+.2f} (live testnet restated ${ws['live_testnet_net_usd']:+.2f} + shadow ${ws['shadow_net_usd']:+.2f}, {ws['total_trades']} trades)")
             for s in rep["sleeves"]:
                 exp = f"{s['expectancy_usd']:+.3f}" if s["expectancy_usd"] is not None else "n/a"
                 raw = f" raw={s['raw_testnet_net_pnl']:+.3f}" if "raw_testnet_net_pnl" in s else ""

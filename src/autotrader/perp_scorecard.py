@@ -10,9 +10,9 @@ Groups:
 - shadow: closed hl_shadow_positions per sleeve (all sleeves present in DB or config,
   including retired ones). Shadow rows already simulate HL fees, slippage and exact
   mainnet funding on mainnet books; funding_paid > 0 means cost paid.
-- paper_dex: venue_paper_closed grouped by paper venue (fees recomputed via venue_paper
-  trade_pnl rules; funding is not modeled by paper venues so funding_paid = 0; R uses
-  venue cfg risk_usd; entry/exit prices include simulated slippage).
+- paper_dex: venue_paper_closed grouped by paper venue. New rows carry exact stored fees_paid
+  (taker entry, maker on TP) and funding_paid (real HL hourly funding, netted in pnl);
+  legacy rows (fees_paid NULL) use legacy fee recompute and funding 0; R uses venue cfg risk_usd.
 """
 import json
 import math
@@ -565,8 +565,27 @@ def shadow_pending_fill_rates(conn):
     return rates
 
 
-def build_testnet_sleeves(conn, closed_rows, open_rows, fills_raw, md, hl_cfg, cost_model=None):
+def _row_val(r, key, default=None):
+    try:
+        keys = r.keys()
+        if key not in keys:
+            return default
+    except AttributeError:
+        if not isinstance(r, dict) or key not in r:
+            return default
+    v = r[key]
+    return default if v is None else v
+
+
+def _window_net_and_count(trades, ref_now_ms, window_ms):
+    lo = int(ref_now_ms) - int(window_ms)
+    sub = [float(t["net_pnl"]) for t in trades if t.get("close_ts_ms") is not None and lo <= int(t["close_ts_ms"]) <= int(ref_now_ms)]
+    return round(sum(sub), 4), len(sub)
+
+
+def build_testnet_sleeves(conn, closed_rows, open_rows, fills_raw, md, hl_cfg, cost_model=None, now_ms=None):
     cm = cost_model or COST_MODEL
+    ref_now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
     mandates = hl_cfg.get("mandates") or {}
     label_to_m = {m.get("label"): (coin, m) for coin, m in mandates.items()}
     cap_default = float(hl_cfg.get("virtual_capital_usd") or 80.0)
@@ -709,6 +728,8 @@ def build_testnet_sleeves(conn, closed_rows, open_rows, fills_raw, md, hl_cfg, c
             "id": g["id"], "group": TESTNET_GROUP, "label": lbl,
             "coin": g["coin"], "kind": g["kind"],
             **metrics,
+            "net_7d_usd": _window_net_and_count(restated_trades, ref_now_ms, 7 * 86_400_000)[0],
+            "trades_7d": _window_net_and_count(restated_trades, ref_now_ms, 7 * 86_400_000)[1],
             "raw_testnet_net_pnl": round(sum(t["net_pnl"] for t in raw_trades), 4),
             "raw_testnet": raw_metrics,
             "fill_matched_trades": fill_matches,
@@ -718,7 +739,8 @@ def build_testnet_sleeves(conn, closed_rows, open_rows, fills_raw, md, hl_cfg, c
     return out
 
 
-def build_shadow_sleeves(conn, hl_cfg):
+def build_shadow_sleeves(conn, hl_cfg, now_ms=None):
+    ref_now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
     cfg_sleeves = list(hl_cfg.get("shadow_sleeves") or [])
     from . import hl_shadow_lab
     extra_fn = getattr(hl_shadow_lab, "all_shadow_sleeves", None)
@@ -762,12 +784,15 @@ def build_shadow_sleeves(conn, hl_cfg):
             "id": f"sh:{sid}", "sleeve_id": sid, "group": SHADOW_GROUP, "label": label,
             "kind": sl.get("kind"),
             **compute_sleeve_metrics(trades, equity_ref=vcap, maker_fill_rate=mfr_map.get(sid), open_count=open_cnt.get(sid, 0)),
+            "net_7d_usd": _window_net_and_count(trades, ref_now_ms, 7 * 86_400_000)[0],
+            "trades_7d": _window_net_and_count(trades, ref_now_ms, 7 * 86_400_000)[1],
             "basis_note": "Shadow sim on mainnet books; fees/slippage/HL funding already netted in pnl; funding_paid > 0 = paid",
         })
     return out
 
 
-def build_paper_sleeves(conn, full_cfg):
+def build_paper_sleeves(conn, full_cfg, now_ms=None):
+    ref_now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
     pv = full_cfg.get("perp_venues") or {}
     venue_ids = list(dict.fromkeys(list(pv.keys()) + [r[0] for r in conn.execute("SELECT DISTINCT venue FROM venue_paper_closed").fetchall()]))
     rows = conn.execute("SELECT * FROM venue_paper_closed").fetchall()
@@ -789,25 +814,69 @@ def build_paper_sleeves(conn, full_cfg):
         fee_taker = float(vc.get("taker_fee_bps", 5.0))
         fee_maker = float(vc.get("maker_fee_bps", 2.0))
         trades = []
+        has_new = False
+        has_legacy = False
         for r in by_v.get(vid, []):
-            fee_bps = fee_maker if r["reason"] == "take_profit" else fee_taker
-            pnl_calc, fees = trade_pnl(r["side"], float(r["size"]), float(r["entry_price"]), float(r["exit_price"]), fee_bps)
-            net = float(r["pnl"] if r["pnl"] is not None else pnl_calc)
-            gross = net + fees
             close_ms = int(r["close_ts_ms"] or 0)
             open_ms = int(r["open_ts_ms"] or 0)
+            net = float(r["pnl"] if r["pnl"] is not None else 0.0)
+            stored_fees = _row_val(r, "fees_paid")
+            if stored_fees is not None:
+                has_new = True
+                fees = float(stored_fees)
+                funding = float(_row_val(r, "funding_paid", 0.0) or 0.0)
+                gross = net + fees + funding
+            else:
+                has_legacy = True
+                fee_bps = fee_maker if r["reason"] == "take_profit" else fee_taker
+                pnl_calc, fees = trade_pnl(r["side"], float(r["size"]), float(r["entry_price"]), float(r["exit_price"]), fee_bps)
+                funding = 0.0
+                gross = net + fees
             trades.append({
-                "net_pnl": net, "gross_pnl": gross, "fees_paid": fees, "funding_paid": 0.0,
+                "net_pnl": net, "gross_pnl": gross, "fees_paid": fees, "funding_paid": funding,
                 "r_multiple": (net / risk_cfg) if risk_cfg > 0 else None,
                 "hold_hours": max(0.0, (close_ms - open_ms) / 3_600_000.0), "close_ts_ms": close_ms,
             })
+        note = "Fees recomputed legacy; funding 0; R / risk_usd"
+        if has_new and not has_legacy:
+            note = "Stored exact fees (taker entry, maker TP) & HL hourly funding netted in pnl; R / risk_usd"
+        elif has_new and has_legacy:
+            note = "New rows: stored exact taker/maker fees + HL funding netted in pnl; legacy rows: legacy fee recompute, funding 0; R / risk_usd"
         out.append({
             "id": f"vp:{vid}", "venue": vid, "group": PAPER_GROUP, "label": f"{vid.upper()} paper DEX",
             "kind": (vc.get("signal") or {}).get("kind"),
             **compute_sleeve_metrics(trades, equity_ref=vcap, maker_fill_rate=None, open_count=open_cnt.get(vid, 0)),
-            "basis_note": "Fees recomputed (maker on TP, taker otherwise); slip embedded in prices; funding not modeled; R / risk_usd",
+            "net_7d_usd": _window_net_and_count(trades, ref_now_ms, 7 * 86_400_000)[0],
+            "trades_7d": _window_net_and_count(trades, ref_now_ms, 7 * 86_400_000)[1],
+            "basis_note": note,
         })
     return out
+
+
+def weekly_system_summary(tn_sleeves, sh_sleeves, now_ms=None, days=7):
+    """One weekly system line: total net across live (testnet restated) and shadow sleeves over trailing `days`."""
+    now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+    tn_net = round(sum(float(s.get("net_7d_usd") or 0.0) for s in tn_sleeves or []), 4)
+    sh_net = round(sum(float(s.get("net_7d_usd") or 0.0) for s in sh_sleeves or []), 4)
+    tn_n = sum(int(s.get("trades_7d") or 0) for s in tn_sleeves or [])
+    sh_n = sum(int(s.get("trades_7d") or 0) for s in sh_sleeves or [])
+    active_sleeves = sum(1 for s in list(tn_sleeves or []) + list(sh_sleeves or []) if int(s.get("trades_7d") or 0) > 0)
+    start_ms = now_ms - int(days) * 86_400_000
+    fmt = lambda ms: datetime.fromtimestamp(ms / 1000.0, timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    return {
+        "window_days": int(days),
+        "window_start_iso": fmt(start_ms),
+        "window_end_iso": fmt(now_ms),
+        "live_testnet_net_usd": tn_net,
+        "shadow_net_usd": sh_net,
+        "total_net_usd": round(tn_net + sh_net, 4),
+        "live_testnet_trades": tn_n,
+        "shadow_trades": sh_n,
+        "total_trades": tn_n + sh_n,
+        "sleeves_with_trades": active_sleeves,
+        "basis": "Live = HL testnet mandates at mainnet-restated net (after fees/slip/HL funding); shadow = simulated mainnet net. Paper DEX excluded.",
+        "line_text": f"last {int(days)}d system net {round(tn_net + sh_net, 4):+.2f} $ (live testnet restated {tn_net:+.2f} $ + shadow {sh_net:+.2f} $) across {tn_n + sh_n} closed trades ({active_sleeves} active sleeves)",
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -899,20 +968,24 @@ def build_scorecard(conn=None, offline=False, md=None, fills_raw=None, now_ms=No
         fills_raw = fills_raw or []
 
         md = md or MainnetMarketData(offline=offline)
-        tn = build_testnet_sleeves(conn, closed_rows, open_rows, fills_raw, md, hl_cfg)
-        sh = build_shadow_sleeves(conn, hl_cfg)
-        vp = build_paper_sleeves(conn, full_cfg)
+        ref_now_ms = int(now_ms if now_ms is not None else time.time() * 1000)
+        tn = build_testnet_sleeves(conn, closed_rows, open_rows, fills_raw, md, hl_cfg, now_ms=ref_now_ms)
+        sh = build_shadow_sleeves(conn, hl_cfg, now_ms=ref_now_ms)
+        vp = build_paper_sleeves(conn, full_cfg, now_ms=ref_now_ms)
         all_sl = tn + sh + vp
         ab_cmp = build_ab_comparisons(tn, sh, hl_cfg)
+        weekly_sys = weekly_system_summary(tn, sh, now_ms=ref_now_ms)
 
-        today = datetime.fromtimestamp((now_ms or int(time.time() * 1000)) / 1000.0, timezone.utc).strftime("%Y-%m-%d")
+        today = datetime.fromtimestamp(ref_now_ms / 1000.0, timezone.utc).strftime("%Y-%m-%d")
         report = {
             "date": today,
             "generated_at": utc_iso(),
             "cost_model": dict(COST_MODEL),
             "min_sample_trades": MIN_SAMPLE_TRADES,
             "ab_comparisons": ab_cmp,
+            "weekly_system": weekly_sys,
             "methodology": {
+                "weekly_system": "weekly_system nets closed trades over the trailing 7 days across live HL testnet mandates (mainnet-restated net) plus shadow sleeves; paused/excluded paper DEX sleeves omitted.",
                 "flag_rule": f"Sleeves with fewer than {MIN_SAMPLE_TRADES} closed trades flagged 'insufficient sample'.",
                 "testnet_raw": "DB hl_testnet_trades.pnl (gross closedPnl minus testnet fill fees; funding not netted in column).",
                 "testnet_restated": "Actual testnet fills repriced at mainnet reference (HL mainnet 1m open at fill minute, or Binance USD-M perp 1m open same minute when HL 1m exceeds retention); taker 4.5 bps / maker 1.5 bps fees, 1.5 bps adverse taker slippage (0 maker slip), real HL mainnet hourly funding over (open, close].",
@@ -936,6 +1009,13 @@ def build_scorecard(conn=None, offline=False, md=None, fills_raw=None, now_ms=No
             conn.close()
 
 
+def _fmt_usd_signed(v):
+    if v is None:
+        return "—"
+    v = float(v)
+    return f"-${abs(v):.2f}" if v < -0.004 else (f"+${v:.2f}" if v > 0.004 else "$0.00")
+
+
 def _fmt_pct(v):
     return f"{v * 100:.1f}%" if v is not None else "—"
 
@@ -955,6 +1035,7 @@ def render_scorecard_md(report):
         f"# Perp sleeve scorecard — {report['date']}",
         "",
         f"Generated `{report['generated_at']}` · Cost model: taker {COST_MODEL['taker_fee_bps']} bps, maker {COST_MODEL['maker_fee_bps']} bps, slip {COST_MODEL['slippage_bps']} bps (taker only), real HL mainnet funding. Flag: <{report['min_sample_trades']} closed trades = `insufficient sample`.",
+        f"**Weekly system (last 7d):** total net **{_fmt_usd_signed((report.get('weekly_system') or {}).get('total_net_usd'))}** — live testnet restated {_fmt_usd_signed((report.get('weekly_system') or {}).get('live_testnet_net_usd'))} ({(report.get('weekly_system') or {}).get('live_testnet_trades', 0)} trades) + shadow {_fmt_usd_signed((report.get('weekly_system') or {}).get('shadow_net_usd'))} ({(report.get('weekly_system') or {}).get('shadow_trades', 0)} trades); paper DEX excluded. Window `{(report.get('weekly_system') or {}).get('window_start_iso', '')}` to `{(report.get('weekly_system') or {}).get('window_end_iso', '')}`.",
         "",
         "## HL testnet mandates (raw vs mainnet-restated)",
         "",

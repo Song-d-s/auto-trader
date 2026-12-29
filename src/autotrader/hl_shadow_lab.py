@@ -4,6 +4,7 @@ Runs directional sleeves and a delta-neutral HL-vs-Binance funding-differential 
 sleeve alongside the live testnet mandate loop. Uses real mainnet books, 1m SL-first
 bracket checks, maker touch penetration, maker/taker fees, and exact funding events.
 """
+import copy
 import json
 import time
 import urllib.parse
@@ -15,6 +16,7 @@ from . import storage
 from .config import load_config
 from .hl_funding_p90 import (
     FUNDING_P90_COINS, FUNDING_P90_SLEEVE, FUNDING_P90_SLEEVE_ID,
+    ensure_funding_p90_tracking_window,
     fetch_hourly_funding_map, funding_p90_decision, funding_p90_sizing,
 )
 from .hl_portfolio import (
@@ -32,6 +34,31 @@ HL_SLIP_BPS = 1.0
 BN_TAKER_FEE = 0.0005
 BN_SLIP_BPS = 1.0
 MAKER_PEN = 0.5 / 10000.0
+
+# Locked frozen-OOS BTC ema_state 4h spec — forward shadow tracking ONLY, never retuned,
+# never in config mandates (so live_hl_testnet never sends testnet orders for it).
+LOCKED_EMA4H_BTC_SLEEVE = {
+    "id": "locked_btc_ema_4h",
+    "label": "BTC ema_state 4h 12/48 (locked)",
+    "kind": "ema_state",
+    "style": "trend",
+    "tf_min": 240,
+    "coins": ["BTC"],
+    "params": {"fast": 12, "slow": 48},
+    "stop": {"mode": "fixed", "bps": 150},
+    "tp_rr": 2.0,
+    "direction": "both",
+    "exit_flip": False,
+    "entry_mode": "taker",
+    "maker_tp": False,
+    "leverage": 5.0,
+    "risk_usd": 1.2,
+    "max_margin_usd": 30.0,
+    "cooldown_min": 10,
+    "max_positions": 1,
+    "virtual_capital_usd": 120.0,
+}
+
 
 # Sleeves disabled by user decision (2026-12-30); cannot be re-enabled via config enabled=True.
 DISABLED_SHADOW_SLEEVE_IDS = frozenset({"degen_momentum", "trend_flip_1h"})
@@ -489,10 +516,10 @@ def _sleeve_coin_specs(hl_cfg, sl):
 def programmatic_shadow_sleeves(hl_cfg):
     """Built-in shadow sleeves merged with config sleeves without editing config.json.
 
-    Note: funding_p90_short is SHADOW ONLY; it never places testnet orders and has no
-    testnet promotion path until it has run for 2 weeks and is explicitly enabled.
+    Note: funding_p90_short and locked_btc_ema_4h are SHADOW ONLY; they never place
+    testnet orders and have no testnet promotion path without explicit user approval.
     """
-    return [dict(FUNDING_P90_SLEEVE)] + no_add_ab_sleeves(hl_cfg)
+    return [dict(FUNDING_P90_SLEEVE), copy.deepcopy(LOCKED_EMA4H_BTC_SLEEVE)] + no_add_ab_sleeves(hl_cfg)
 
 
 def no_add_ab_sleeves(hl_cfg):
@@ -588,6 +615,7 @@ def shadow_tick(conn):
     if not sleeves:
         return ""
     ensure_shadow_tables(conn)
+    ensure_funding_p90_tracking_window(conn)
     info = _main_info()
     sz_map = _sz_map(info)
     now_ms = int(time.time() * 1000)

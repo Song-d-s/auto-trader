@@ -60,6 +60,22 @@ class DydxAdapter(VenueAdapter):
                     out[t.split("-")[0]] = px
         return out
 
+    def book_mids(self, coins):
+        """Bid/ask mid from top-of-book orderbook prices for requested coins only (not oraclePrice)."""
+        out = {}
+        for c in coins or []:
+            try:
+                sym = self.symbol_for(c)
+                book = self._get_json(f"/orderbooks/perpetualMarket/{sym}")
+                bids, asks = book.get("bids") or [], book.get("asks") or []
+                if bids and asks:
+                    bid, ask = float(bids[0]["price"]), float(asks[0]["price"])
+                    if bid > 0 and ask > 0:
+                        out[c] = (bid + ask) / 2.0
+            except Exception:
+                continue
+        return out
+
     def quote(self, coin):
         sym = self.symbol_for(coin)
         book = self._get_json(f"/orderbooks/perpetualMarket/{sym}")

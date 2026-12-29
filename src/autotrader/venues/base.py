@@ -82,6 +82,10 @@ class VenueAdapter:
     def mids(self):
         raise NotImplementedError
 
+    def book_mids(self, coins):
+        """Bid/ask mid for requested coins where supported, else default mids()."""
+        return self.mids()
+
     def quote(self, coin):
         m = self.mids().get(coin)
         return {"bid": m or 0.0, "ask": m or 0.0, "last": m or 0.0}
