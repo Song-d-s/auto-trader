@@ -121,6 +121,10 @@ def _migrate_live_schema(conn):
         conn.execute("ALTER TABLE live_orders ADD COLUMN sold_shares REAL DEFAULT 0")
     if "sale_proceeds" not in cols:
         conn.execute("ALTER TABLE live_orders ADD COLUMN sale_proceeds REAL DEFAULT 0")
+    if "clv_backfill_tries" not in cols:
+        conn.execute("ALTER TABLE live_orders ADD COLUMN clv_backfill_tries INTEGER NOT NULL DEFAULT 0")
+    if "clv_backfill_last_try" not in cols:
+        conn.execute("ALTER TABLE live_orders ADD COLUMN clv_backfill_last_try REAL")
     conn.commit()
 
 

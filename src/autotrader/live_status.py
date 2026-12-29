@@ -189,7 +189,7 @@ def build_status_snapshot(conn=None, refresh_live=True, fast=False):
             "SELECT COUNT(clv), AVG(clv) FROM live_orders WHERE size_matched > 0 AND clv IS NOT NULL"
         ).fetchone()
         quote_clv = conn.execute(
-            "SELECT COUNT(clv), AVG(clv) FROM live_orders WHERE status NOT IN ('LIVE','FILLED','SETTLED') AND size_matched <= 0 AND clv IS NOT NULL"
+            "SELECT COUNT(clv), AVG(clv) FROM live_orders WHERE status='CANCELED' AND size_matched <= 0 AND clv IS NOT NULL"
         ).fetchone()
 
         cache_raw = storage.kv_get(conn, "pm_live_port_cache_json", "")

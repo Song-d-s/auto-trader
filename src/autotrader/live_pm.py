@@ -649,6 +649,9 @@ def allocate_buys_fifo(rows, buy_acts):
             return False
         if exps[rid] is not None and ats > exps[rid] + 120:
             return False
+        # Legacy NULL-expiration rows get a 12h lifetime cap (observed GTD lifetimes max ~12h).
+        if exps[rid] is None and pts[rid] is not None and ats > pts[rid] + 12 * 3600:
+            return False
         return True
 
     for r in rows_sorted:
@@ -773,19 +776,23 @@ def reconcile_wallet_fills(
     return updated
 
 
-def snapshot_kickoff_clv(conn, now, client=None, window_min=15, max_backfill=20):
+def snapshot_kickoff_clv(
+    conn, now, client=None, window_min=15, max_backfill=10, max_backfill_tries=4, retry_cooldown_h=6.0
+):
     """Record kickoff close_prob/clv for fills, early exits, and unfilled bids.
 
     Near kickoff (-window_min..0 min): live batched midpoint (never snapshot later in-play books as close).
     Missed window (mins < -window_min, e.g. daemon downtime): historical as_of lookup at kickoff timestamp
     when client is provided. Strictly pre-kickoff (ts <= kickoff_ts, within 30 min before); never falls back
     to a post-kickoff point even if the API returns one in a sparse market.
+    Retries are bounded: never-tried rows (tries=0) sort ahead of retries so permanently-empty newer rows
+    cannot starve older backfillable rows. No-data misses increment tries (max max_backfill_tries); transient
+    API errors only set last_try cooldown and do not consume the retry budget.
     """
     rows = conn.execute(
-        "SELECT id, token_id, price, game_start FROM live_orders WHERE close_prob IS NULL AND token_id IS NOT NULL ORDER BY game_start DESC"
+        "SELECT id, token_id, price, game_start FROM live_orders WHERE close_prob IS NULL AND token_id IS NOT NULL"
     ).fetchall()
     targets = []
-    late = []
     for r in rows:
         gm_ts = parse_iso(r["game_start"])
         if gm_ts is None:
@@ -793,8 +800,6 @@ def snapshot_kickoff_clv(conn, now, client=None, window_min=15, max_backfill=20)
         mins = (gm_ts - now).total_seconds() / 60.0
         if -window_min <= mins <= 0:
             targets.append((r, gm_ts))
-        elif mins < -window_min and client is not None:
-            late.append((r, gm_ts))
     n = 0
     if targets:
         try:
@@ -813,30 +818,49 @@ def snapshot_kickoff_clv(conn, now, client=None, window_min=15, max_backfill=20)
             )
             n += 1
     late_filled = 0
-    for r, gm_ts in late[:max_backfill]:
-        age_s = now.timestamp() - gm_ts.timestamp()
-        if age_s > 14 * 86400:
-            continue
-        try:
+    if client is not None:
+        now_epoch = now.timestamp()
+        late = []
+        for r in conn.execute(
+            """SELECT id, token_id, price, game_start, COALESCE(clv_backfill_tries, 0) AS tries
+               FROM live_orders
+               WHERE close_prob IS NULL AND token_id IS NOT NULL
+                 AND COALESCE(clv_backfill_tries, 0) < ?
+                 AND (clv_backfill_last_try IS NULL OR ? - clv_backfill_last_try >= ?)""",
+            (max_backfill_tries, now_epoch, retry_cooldown_h * 3600.0),
+        ).fetchall():
+            gm_ts = parse_iso(r["game_start"])
+            if gm_ts is None:
+                continue
+            age_s = now_epoch - gm_ts.timestamp()
+            if (age_s / 60.0) > window_min and age_s <= 14 * 86400:
+                late.append((r, gm_ts))
+        # Never-tried rows first (by tries asc), newest kickoff first within equal tries.
+        late.sort(key=lambda t: (int(t[0]["tries"]), -t[1].timestamp(), int(t[0]["id"])))
+        for r, gm_ts in late[:max_backfill]:
             gm_epoch = gm_ts.timestamp()
-            items = client.list_price_history(asset_id=str(r["token_id"]), as_of=int(gm_epoch)).first_page().items
+            try:
+                items = client.list_price_history(asset_id=str(r["token_id"]), as_of=int(gm_epoch)).first_page().items
+            except Exception:
+                conn.execute("UPDATE live_orders SET clv_backfill_last_try=? WHERE id=?", (now_epoch, r["id"]))
+                continue
             pre_pts = []
             for p in items or []:
                 ts = p.timestamp.timestamp() if hasattr(p.timestamp, "timestamp") else float(p.timestamp)
                 if gm_epoch - 1800 <= ts <= gm_epoch:
                     pre_pts.append((ts, float(p.price)))
-            if not pre_pts:
-                continue
-            close_p = round(max(pre_pts, key=lambda x: x[0])[1], 5)
-            if not (0 < close_p < 1):
-                continue
-            conn.execute(
-                "UPDATE live_orders SET close_prob=?, clv=? WHERE id=? AND close_prob IS NULL",
-                (close_p, round(close_p - float(r["price"]), 5), r["id"]),
-            )
-            late_filled += 1
-        except Exception:
-            continue
+            close_p = round(max(pre_pts, key=lambda x: x[0])[1], 5) if pre_pts else None
+            if close_p is not None and 0 < close_p < 1:
+                conn.execute(
+                    "UPDATE live_orders SET close_prob=?, clv=?, clv_backfill_last_try=? WHERE id=? AND close_prob IS NULL",
+                    (close_p, round(close_p - float(r["price"]), 5), now_epoch, r["id"]),
+                )
+                late_filled += 1
+            else:
+                conn.execute(
+                    "UPDATE live_orders SET clv_backfill_tries=COALESCE(clv_backfill_tries, 0)+1, clv_backfill_last_try=? WHERE id=?",
+                    (now_epoch, r["id"]),
+                )
     if n or late_filled:
         storage.log_signal(conn, "pm", None, "LIVE_CLV_SNAP", f"recorded kickoff close on {n + late_filled} orders ({late_filled} backfilled at historical kickoff)", "")
     return n + late_filled

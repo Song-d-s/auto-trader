@@ -680,7 +680,7 @@ class TestKickoffClvSnapshot(unittest.TestCase):
         from autotrader.live_pm import snapshot_kickoff_clv
         conn = sqlite3.connect(":memory:")
         conn.row_factory = sqlite3.Row
-        conn.execute("CREATE TABLE live_orders (id INTEGER PRIMARY KEY, token_id TEXT, price REAL, game_start TEXT, close_prob REAL, clv REAL)")
+        conn.execute("CREATE TABLE live_orders (id INTEGER PRIMARY KEY, token_id TEXT, price REAL, game_start TEXT, close_prob REAL, clv REAL, clv_backfill_tries INTEGER NOT NULL DEFAULT 0, clv_backfill_last_try REAL)")
         conn.execute("CREATE TABLE signal_log (ts TEXT, module TEXT, ref TEXT, action TEXT, reason TEXT, detail TEXT)")
         rows = [
             (1, "t_fill", 0.18, "2026-12-27T11:58:00+00:00", None, None),
@@ -689,7 +689,7 @@ class TestKickoffClvSnapshot(unittest.TestCase):
             (4, "t_stale", 0.20, "2026-12-27T11:00:00+00:00", None, None),
             (5, "t_pre", 0.30, "2026-12-27T12:10:00+00:00", None, None),
         ]
-        conn.executemany("INSERT INTO live_orders VALUES (?,?,?,?,?,?)", rows)
+        conn.executemany("INSERT INTO live_orders (id, token_id, price, game_start, close_prob, clv) VALUES (?,?,?,?,?,?)", rows)
         books = {
             "t_fill": {"best_bid": 0.20, "best_ask": 0.22},
             "t_sold": {"best_bid": 0.20, "best_ask": 0.22},
@@ -794,7 +794,7 @@ class TestKickoffBackfillAndActivityBounds(unittest.TestCase):
         conn = sqlite3.connect(":memory:")
         conn.row_factory = sqlite3.Row
         conn.execute(
-            "CREATE TABLE live_orders (id INTEGER PRIMARY KEY, order_id TEXT, token_id TEXT, placed_at TEXT, price REAL, shares REAL DEFAULT 5, size_matched REAL DEFAULT 0, expiration REAL, note TEXT, last_sync_at TEXT, game_start TEXT, close_prob REAL, clv REAL, status TEXT DEFAULT 'FILLED')"
+            "CREATE TABLE live_orders (id INTEGER PRIMARY KEY, order_id TEXT, token_id TEXT, placed_at TEXT, price REAL, shares REAL DEFAULT 5, size_matched REAL DEFAULT 0, expiration REAL, note TEXT, last_sync_at TEXT, game_start TEXT, close_prob REAL, clv REAL, status TEXT DEFAULT 'FILLED', clv_backfill_tries INTEGER NOT NULL DEFAULT 0, clv_backfill_last_try REAL)"
         )
         conn.execute("CREATE TABLE signal_log (ts TEXT, module TEXT, ref TEXT, action TEXT, reason TEXT, detail TEXT)")
         return conn
@@ -934,6 +934,7 @@ class TestKickoffBackfillAndActivityBounds(unittest.TestCase):
             ("p1", "Will B win?", "Yes", "EPL", 0.2, 10.0, 2.5, "CANCELED", -0.08),
             ("f1", "Will C win?", "Yes", "EPL", 0.2, 5.0, 5.0, "FILLED", 0.01),
             ("s1", "Will D win?", "Yes", "EPL", 0.2, 5.0, 5.0, "SETTLED", 0.03),
+            ("r1", "Will E win?", "Yes", "EPL", 0.2, 5.0, 0.0, "REJECTED", 0.05),
         ]
         conn.executemany(
             "INSERT INTO live_orders (order_id, token_id, market_id, match_key, question, outcome, league, price, shares, stake, model_prob, size_matched, status, clv, placed_at, expiration) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 1766800000)",
@@ -945,3 +946,76 @@ class TestKickoffBackfillAndActivityBounds(unittest.TestCase):
                 snap = build_status_snapshot(conn=conn, refresh_live=False, fast=False)
         self.assertEqual(snap["totals"]["quote_clv_count"], 1)
         self.assertAlmostEqual(snap["totals"]["avg_quote_clv"], 0.02)
+    def test_backfill_retries_capped_and_cannot_starve_older_rows(self):
+        from datetime import datetime, timedelta, timezone
+        from types import SimpleNamespace
+        from autotrader.live_pm import snapshot_kickoff_clv
+
+        conn = self._conn()
+        rows = [(i, f"t_unf_{i}", 0.2, "2026-12-27T12:00:00+00:00") for i in range(12)]
+        rows.append((99, "t_old_fill", 0.2, "2026-12-26T12:00:00+00:00"))
+        conn.executemany("INSERT INTO live_orders (id, token_id, price, game_start) VALUES (?,?,?,?)", rows)
+
+        def hist(asset_id, as_of):
+            gm = datetime(2026, 12, 26 if asset_id == "t_old_fill" else 27, 12, 0, tzinfo=timezone.utc)
+            items = [SimpleNamespace(timestamp=gm - timedelta(seconds=20), price=0.275)] if asset_id == "t_old_fill" else []
+            return SimpleNamespace(first_page=lambda: SimpleNamespace(items=items))
+
+        client = mock.Mock()
+        client.list_price_history.side_effect = hist
+        now = datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc)
+        with mock.patch("autotrader.live_pm.get_books", return_value={}):
+            snapshot_kickoff_clv(conn, now, client=client, max_backfill=5, max_backfill_tries=2)
+            self.assertEqual(client.list_price_history.call_count, 5)
+            self.assertIsNone(conn.execute("SELECT close_prob FROM live_orders WHERE id=99").fetchone()[0])
+
+            for tick in range(1, 12):
+                now = now + timedelta(hours=6, seconds=1)
+                snapshot_kickoff_clv(conn, now, client=client, max_backfill=5, max_backfill_tries=2)
+                got_old = conn.execute("SELECT close_prob FROM live_orders WHERE id=99").fetchone()[0]
+                if got_old is not None and tick >= 4:
+                    break
+            self.assertAlmostEqual(got_old, 0.275)
+
+            for tick in range(15):
+                now = now + timedelta(hours=6, seconds=1)
+                snapshot_kickoff_clv(conn, now, client=client, max_backfill=5, max_backfill_tries=2)
+            unf_tries = [r[0] for r in conn.execute("SELECT clv_backfill_tries FROM live_orders WHERE id < 12")]
+            self.assertTrue(all(t == 2 for t in unf_tries), unf_tries)
+            client.list_price_history.reset_mock()
+            now = now + timedelta(hours=7)
+            snapshot_kickoff_clv(conn, now, client=client, max_backfill=5, max_backfill_tries=2)
+            client.list_price_history.assert_not_called()
+
+    def test_backfill_transient_error_cools_down_without_burning_budget(self):
+        from datetime import datetime, timezone
+        from autotrader.live_pm import snapshot_kickoff_clv
+
+        conn = self._conn()
+        conn.execute(
+            "INSERT INTO live_orders (id, token_id, price, game_start) VALUES (1, 't1', 0.2, '2026-12-27T12:00:00+00:00')"
+        )
+        client = mock.Mock()
+        client.list_price_history.side_effect = RuntimeError("upstream timeout")
+        now = datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc)
+        self.assertEqual(snapshot_kickoff_clv(conn, now, client=client), 0)
+        tries, last_try = conn.execute("SELECT clv_backfill_tries, clv_backfill_last_try FROM live_orders WHERE id=1").fetchone()
+        self.assertEqual(tries, 0)
+        self.assertIsNotNone(last_try)
+        snapshot_kickoff_clv(conn, now, client=client)
+        self.assertEqual(client.list_price_history.call_count, 1)
+
+    def test_allocate_fifo_null_expiration_has_12h_cap(self):
+        from types import SimpleNamespace
+        from autotrader.live_pm import allocate_buys_fifo
+        from autotrader.util import parse_iso
+
+        conn = self._conn()
+        conn.execute(
+            "INSERT INTO live_orders (id, order_id, token_id, placed_at, price, shares, size_matched, expiration, status) VALUES (1,'o1','t1','2026-12-20T12:00:00Z',0.2,5,0,NULL,'CANCELED')"
+        )
+        rows = conn.execute("SELECT * FROM live_orders").fetchall()
+        late_act = [{"shares": 5.0, "price": 0.2, "ts": parse_iso("2026-12-21T20:00:00Z")}]
+        self.assertEqual(allocate_buys_fifo(rows, late_act)[1], 0.0)
+        near_act = [{"shares": 5.0, "price": 0.2, "ts": parse_iso("2026-12-20T14:00:00Z")}]
+        self.assertEqual(allocate_buys_fifo(rows, near_act)[1], 5.0)
