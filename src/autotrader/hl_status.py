@@ -201,6 +201,10 @@ def _feed_row(r):
         label, tone, reason = "STARTED", "good", "Bot loop started"
     elif action == "HL_TN_BOT_STOP":
         label, tone = "STOPPED", "warn"
+    elif action == "HL_TN_RISK_PAUSE":
+        label, tone = "RISK PAUSE", "bad"
+    elif action == "HL_TN_MAX_POS":
+        label, tone = "MAX POS", "warn"
     else:
         label, tone = action.replace("HL_TN_", "") or "EVENT", "neutral"
     body = f"{reason} · {detail}" if detail and detail not in reason else reason
@@ -470,7 +474,8 @@ def build_hl_snapshot(refresh=True):
         for c in open_coins:
             cl = _coin_cluster(c, clusters)
             cluster_open[cl] = cluster_open.get(cl, 0) + 1
-        max_open = int(cfg.get("max_open_positions", 2))
+        from .hl_risk_guard import RISK_PAUSE_KV, effective_max_open_positions, evaluate_daily_risk_guard
+        max_open = effective_max_open_positions(cfg)
         cluster_cap = int(cfg.get("cluster_max_positions", 1))
         cluster_max_pos = cluster_cap
 
@@ -621,6 +626,19 @@ def build_hl_snapshot(refresh=True):
                 if r:
                     sl["net_expectancy"] = r.get("net_expectancy_usd")
                     sl["net_expectancy_r"] = r.get("net_expectancy_r")
+        try:
+            stored_pu = int(float(storage.kv_get(conn, RISK_PAUSE_KV, "0") or 0))
+            rg = evaluate_daily_risk_guard(
+                mock_equity if mock_equity is not None else eq, realized_day, upnl,
+                int(time.time() * 1000), stored_pu, max_open=max_open,
+            )
+            ev_rows = conn.execute(
+                "SELECT id, ts, ref, action, reason, detail FROM signal_log WHERE action IN ('HL_TN_RISK_PAUSE','HL_TN_MAX_POS') ORDER BY id DESC LIMIT 5"
+            ).fetchall()
+            rg["events"] = [_feed_row(r) for r in ev_rows]
+            payload["risk_guard"] = rg
+        except Exception:
+            payload["risk_guard"] = None
         storage.kv_set(conn, "hl_widget_cache_json", json.dumps(payload))
         return payload
     finally:

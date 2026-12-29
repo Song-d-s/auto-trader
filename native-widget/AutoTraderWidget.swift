@@ -392,6 +392,17 @@ struct HlSnapshot: Codable {
     let action_warning: String?
     let shadow: HlShadowSnapshot?
     let scorecard: HlScorecardSummary?
+    let risk_guard: HlRiskGuard?
+}
+
+struct HlRiskGuard: Codable {
+    let paused: Bool?
+    let breach: Bool?
+    let day_loss_usd: Double?
+    let threshold_usd: Double?
+    let pause_until_iso: String?
+    let max_open_positions: Int?
+    let events: [HlFeedItem]?
 }
 
 struct HlScorecardRow: Codable, Identifiable {
@@ -2942,6 +2953,12 @@ struct AutoTraderWidgetView: View {
                 haltBanner(s.halt_reason.isEmpty ? "HL risk halt" : s.halt_reason)
                     .padding(.horizontal, 18)
                     .padding(.top, 7)
+            } else if let s = vm.hl, s.risk_guard?.paused == true {
+                let lossTxt = String(format: "%.2f", s.risk_guard?.day_loss_usd ?? 0)
+                let thrTxt = String(format: "%.2f", s.risk_guard?.threshold_usd ?? 0)
+                haltBanner("Daily risk guard: flat until 00:00 UTC (loss $\(lossTxt) ≥ $\(thrTxt))")
+                    .padding(.horizontal, 18)
+                    .padding(.top, 7)
             } else if let s = vm.hl, !s.automation.running, !s.positions.isEmpty {
                 HStack(spacing: 7) {
                     Image(systemName: "shield.lefthalf.filled").font(.system(size: 10.5))
@@ -3146,6 +3163,12 @@ struct AutoTraderWidgetView: View {
                 HStack {
                     MicroLabel("OPEN PERPS", color: Palette.textSecondary)
                     Spacer()
+                    if let rg = vm.hl?.risk_guard {
+                        Text(rg.paused == true ? "PAUSED till 00:00 UTC" : "Max \(rg.max_open_positions ?? 3) pos · 2%/day guard")
+                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(rg.paused == true ? Palette.danger : Palette.textTertiary)
+                            .padding(.trailing, 4)
+                    }
                     Text("\(vm.hl?.watch.count ?? 7) mandates · locked TP")
                         .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                         .foregroundStyle(Palette.textTertiary)
@@ -3387,7 +3410,7 @@ struct AutoTraderWidgetView: View {
                     Image(systemName: "square.stack.3d.up.fill")
                         .font(.system(size: 10))
                         .foregroundStyle(theme.accent.opacity(0.8))
-                    Text("Each pair trades its own pre-OOS strategy/direction/SL/TP.\n1 live position per coin (HL nets per coin) · daily guard off · $60 backstop.")
+                    Text("Each pair trades its own pre-OOS strategy/direction/SL/TP.\n1 live position per coin (HL nets per coin) · max 3 open · 2%/day loss guard → flat till 00:00 UTC · $60 backstop.")
                         .font(.system(size: 9, weight: .medium))
                         .foregroundStyle(Palette.textSecondary)
                         .lineSpacing(2)

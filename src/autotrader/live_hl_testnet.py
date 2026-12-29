@@ -12,6 +12,11 @@ import hyperliquid.utils.constants as C
 from . import storage
 from .config import DATA_DIR, load_config
 from .risk.hyperliquid import evaluate_perp_order
+from .hl_risk_guard import (
+    MAX_OPEN_POSITIONS, MAX_POS_LOG_TS_KV, RISK_PAUSE_KV, RISK_PAUSE_LOGGED_KV,
+    effective_max_open_positions, entry_slot_block_reason, evaluate_daily_risk_guard,
+    testnet_equity_and_upnl,
+)
 from .util import utc_iso
 
 TESTNET_URL = "https://api.hyperliquid-testnet.xyz"
@@ -449,6 +454,23 @@ def _ensure_protective(conn, aex, info, master, pos, sz_dec, cfg, db_row=None, f
     return ok_sl and ok_tp
 
 
+def _safe_spot_user_state(info, master):
+    try:
+        return info.spot_user_state(master) or {}
+    except Exception:
+        return {}
+
+
+def _log_max_pos_throttled(conn, now_ms, occupied_n, max_open):
+    now_s = now_ms // 1000
+    last_s = int(float(storage.kv_get(conn, MAX_POS_LOG_TS_KV, "0") or 0))
+    if now_s - last_s >= 300:
+        storage.kv_set(conn, MAX_POS_LOG_TS_KV, str(now_s))
+        storage.log_signal(conn, HALT_MODULE, None, "HL_TN_MAX_POS",
+                           f"Max {max_open} open positions cap — new entries held",
+                           f"{occupied_n} coins occupied (open + pending orders)")
+
+
 def _state_for_risk(conn, cfg, pos_map):
     cap = cfg["virtual_capital_usd"]
     realized_all = conn.execute("SELECT COALESCE(SUM(pnl),0) FROM hl_testnet_trades WHERE status='CLOSED'").fetchone()[0]
@@ -767,6 +789,29 @@ def tick_hl_testnet(conn):
         storage.set_halted(conn, HALT_MODULE, f"HL testnet max drawdown breached (eq {state['equity']:.2f})")
         return "halted_drawdown"
 
+    now_ms = int(time.time() * 1000)
+    max_open_cap = effective_max_open_positions(hl, MAX_OPEN_POSITIONS)
+    eq_tn, upnl_tn = testnet_equity_and_upnl(_safe_spot_user_state(info, master), pos_map, state["equity"])
+    stored_pu = int(float(storage.kv_get(conn, RISK_PAUSE_KV, "0") or 0))
+    guard = evaluate_daily_risk_guard(eq_tn, state["daily_realized_pnl"], upnl_tn, now_ms, stored_pu)
+    if guard["paused"]:
+        if guard["pause_until_ms"] != stored_pu:
+            storage.kv_set(conn, RISK_PAUSE_KV, str(guard["pause_until_ms"]))
+        if guard["breach"] and int(storage.kv_get(conn, RISK_PAUSE_LOGGED_KV, "0") or 0) != guard["pause_until_ms"]:
+            storage.kv_set(conn, RISK_PAUSE_LOGGED_KV, str(guard["pause_until_ms"]))
+            storage.log_signal(
+                conn, HALT_MODULE, None, "HL_TN_RISK_PAUSE",
+                f"Daily loss ${guard['day_loss_usd']:.2f} reached 2% of equity ${guard['equity']:.2f} — flat until 00:00 UTC",
+                f"loss=${guard['day_loss_usd']:.2f} threshold=${guard['threshold_usd']:.2f} until={guard['pause_until_iso']}",
+            )
+        if pos_map:
+            _panic_flatten(conn, aex, info, master, "daily 2% risk guard — flat until 00:00 UTC", sz_map)
+        else:
+            _cancel_all_orders(aex, info, master)
+        conn.execute("UPDATE hl_testnet_pending SET status='CANCELLED' WHERE status='PENDING'")
+        conn.commit()
+        return f"risk_paused_until_{guard['pause_until_iso']}"
+
     daily_lim = float(hl.get("daily_loss_limit_usd", 0) or 0)
     entry_blocked = daily_lim > 0 and state["daily_realized_pnl"] <= -daily_lim
 
@@ -846,7 +891,11 @@ def tick_hl_testnet(conn):
             continue
         if coin in pos_map or coin in open_db_coins or coin in pending_coins:
             continue
-        if not cluster_allows_new_position(coin, list(pos_map.keys()), hl):
+        occupied = set(pos_map.keys()) | open_db_coins | pending_coins
+        if entry_slot_block_reason(occupied, max_open_cap):
+            _log_max_pos_throttled(conn, now_ms, len(occupied), max_open_cap)
+            break
+        if not cluster_allows_new_position(coin, list(pos_map.keys()), dict(hl, max_open_positions=max_open_cap)):
             continue
         if time.time() < float(storage.kv_get(conn, f"hl_tn_cd_{coin}", "0") or 0):
             continue
@@ -906,8 +955,8 @@ def tick_hl_testnet(conn):
                 continue
         sl_est, tp_est = build_brackets(ref_px, side_str, stop_frac, tp_rr, sdec)
         order = {"side": side_str, "price": limit_px, "size": size, "sl_price": sl_est, "leverage": lev, "margin_mode": "isolated"}
-        risk_cfg = mandate_risk_cfg(hl, m)
-        dec = evaluate_perp_order(order, dict(state, open_positions=len(pos_map)), risk_cfg, halted=False)
+        risk_cfg = mandate_risk_cfg(dict(hl, max_open_positions=max_open_cap), m)
+        dec = evaluate_perp_order(order, dict(state, open_positions=len(occupied)), risk_cfg, halted=False)
         storage.log_signal(conn, HALT_MODULE, coin, "HL_TN_SIGNAL", f"{side_str} [{m.get('label', '')[:24]}] -> {dec.reason}", f"px={limit_px} sz={size} sl={sl_est} tp={tp_est} st={stop_frac*10000:.0f}bp tpR={tp_rr:g} lev={lev:g}x")
         if not dec.ok or size <= 0:
             storage.kv_set(conn, f"hl_tn_last_sig_t_{coin}", str(sct))
