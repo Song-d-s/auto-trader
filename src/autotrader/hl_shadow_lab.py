@@ -19,7 +19,7 @@ from .hl_funding_p90 import (
 )
 from .hl_portfolio import (
     candles_to_tf, compute_signal_series, direction_allows, interval_for,
-    maker_touch_price, mandate_risk_cfg, size_for_mandate, stop_frac_at,
+    maker_touch_price, mandate_risk_cfg, pyramid_spec, size_for_mandate, stop_frac_at,
 )
 from .live_hl_testnet import build_brackets, effective_leverage, format_price, format_size
 from .util import utc_iso
@@ -485,7 +485,32 @@ def programmatic_shadow_sleeves(hl_cfg):
     Note: funding_p90_short is SHADOW ONLY; it never places testnet orders and has no
     testnet promotion path until it has run for 2 weeks and is explicitly enabled.
     """
-    return [dict(FUNDING_P90_SLEEVE)]
+    return [dict(FUNDING_P90_SLEEVE)] + no_add_ab_sleeves(hl_cfg)
+
+
+def no_add_ab_sleeves(hl_cfg):
+    """One matching shadow sleeve (full target size at entry, zero pyramid adds) per T&S mandate."""
+    out = []
+    for coin, m in sorted((hl_cfg.get("mandates") or {}).items()):
+        pspec = pyramid_spec(m)
+        if pspec is None:
+            continue
+        sl = dict(m)
+        sl.pop("pyramid", None)
+        sl.update({
+            "id": f"ab_noadd_{coin}",
+            "label": f"{m.get('label') or coin} · no-add A/B",
+            "coins": [coin],
+            "max_positions": 1,
+            "ab_pair": {
+                "mandate_coin": coin,
+                "mandate_label": m.get("label") or coin,
+                "pyramid": pspec,
+                "sizing_note": "No-add sleeve enters full mandate size (size_for_mandate) with no starter_frac and no adds.",
+            },
+        })
+        out.append(sl)
+    return out
 
 
 def all_shadow_sleeves(hl_cfg):

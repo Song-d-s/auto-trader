@@ -814,6 +814,50 @@ def build_paper_sleeves(conn, full_cfg):
 # Report assembly + rendering + CLI entry
 # ---------------------------------------------------------------------------
 
+def build_ab_comparisons(tn_sleeves, sh_sleeves, hl_cfg):
+    """Pair every Taste & Scale mandate with its no-add shadow sleeve."""
+    from .hl_portfolio import pyramid_spec
+
+    tn_by_label = {s.get("label"): s for s in tn_sleeves or []}
+    sh_by_sid = {s.get("sleeve_id"): s for s in sh_sleeves or []}
+    out = []
+    for coin, m in sorted((hl_cfg.get("mandates") or {}).items()):
+        pspec = pyramid_spec(m)
+        if pspec is None:
+            continue
+        mlabel = m.get("label") or coin
+        ts = tn_by_label.get(mlabel)
+        no = sh_by_sid.get(f"ab_noadd_{coin}")
+        if ts is None or no is None:
+            continue
+        ts_exp = ts.get("expectancy_usd")
+        no_exp = no.get("expectancy_usd")
+        diff = round(ts_exp - no_exp, 6) if (ts_exp is not None and no_exp is not None) else None
+        raw_exp = (ts.get("raw_testnet") or {}).get("expectancy_usd")
+        raw_diff = round(raw_exp - no_exp, 6) if (raw_exp is not None and no_exp is not None) else None
+        insuff = bool(ts.get("insufficient_sample", True) or no.get("insufficient_sample", True))
+        out.append({
+            "coin": coin,
+            "pair_label": f"{mlabel} vs no-add shadow",
+            "mandate_label": mlabel,
+            "ts_sleeve_id": ts.get("id"),
+            "noadd_sleeve_id": no.get("id"),
+            "ts_expectancy_usd": ts_exp,
+            "ts_trade_count": ts.get("trade_count", 0),
+            "ts_raw_expectancy_usd": raw_exp,
+            "ts_net_pnl": ts.get("net_pnl"),
+            "ts_raw_net_pnl": ts.get("raw_testnet_net_pnl"),
+            "noadd_expectancy_usd": no_exp,
+            "noadd_trade_count": no.get("trade_count", 0),
+            "noadd_net_pnl": no.get("net_pnl"),
+            "diff_usd": diff,
+            "diff_raw_usd": raw_diff,
+            "insufficient_sample": insuff,
+            "flag": "insufficient sample" if insuff else "ok",
+        })
+    return out
+
+
 def build_scorecard(conn=None, offline=False, md=None, fills_raw=None, now_ms=None, full_cfg=None):
     own = conn is None
     if own:
@@ -859,6 +903,7 @@ def build_scorecard(conn=None, offline=False, md=None, fills_raw=None, now_ms=No
         sh = build_shadow_sleeves(conn, hl_cfg)
         vp = build_paper_sleeves(conn, full_cfg)
         all_sl = tn + sh + vp
+        ab_cmp = build_ab_comparisons(tn, sh, hl_cfg)
 
         today = datetime.fromtimestamp((now_ms or int(time.time() * 1000)) / 1000.0, timezone.utc).strftime("%Y-%m-%d")
         report = {
@@ -866,12 +911,14 @@ def build_scorecard(conn=None, offline=False, md=None, fills_raw=None, now_ms=No
             "generated_at": utc_iso(),
             "cost_model": dict(COST_MODEL),
             "min_sample_trades": MIN_SAMPLE_TRADES,
+            "ab_comparisons": ab_cmp,
             "methodology": {
                 "flag_rule": f"Sleeves with fewer than {MIN_SAMPLE_TRADES} closed trades flagged 'insufficient sample'.",
                 "testnet_raw": "DB hl_testnet_trades.pnl (gross closedPnl minus testnet fill fees; funding not netted in column).",
                 "testnet_restated": "Actual testnet fills repriced at mainnet reference (HL mainnet 1m open at fill minute, or Binance USD-M perp 1m open same minute when HL 1m exceeds retention); taker 4.5 bps / maker 1.5 bps fees, 1.5 bps adverse taker slippage (0 maker slip), real HL mainnet hourly funding over (open, close].",
                 "expectancy": "expectancy_usd = mean net PnL per closed trade; expectancy_r = mean net R per closed trade (R denominator = initial stop risk USD for testnet, risk_usd column for shadow/paper).",
                 "max_drawdown": "Max peak-to-trough drawdown on cumulative closed-trade net USD curve (ordered by close time).",
+                "ab_pyramid": "A/B pairs each Taste & Scale testnet mandate (restated headline, raw also shown) with a shadow sleeve using identical signal/SL/TP/entry-mode params but full target size at entry and zero pyramid adds. diff_usd = T&S restated exp - no-add shadow exp.",
                 "sharpe_daily": "Annualized sqrt(365) Sharpe of daily net USD returns normalized by reference equity, zero-filled over calendar days from first to last close date.",
                 "maker_fill_rate": "Testnet: share of entry notional filled passively (crossed=False); shadow: FILLED/(FILLED+CANCELLED) limit orders; paper DEX: null (immediate market-style fills).",
                 "funding_sign": "funding_paid > 0 = net cost paid by sleeve; < 0 = net funding received.",
