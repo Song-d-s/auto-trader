@@ -13,6 +13,10 @@ from hyperliquid.info import Info
 
 from . import storage
 from .config import load_config
+from .hl_funding_p90 import (
+    FUNDING_P90_COINS, FUNDING_P90_SLEEVE, FUNDING_P90_SLEEVE_ID,
+    fetch_hourly_funding_map, funding_p90_decision, funding_p90_sizing,
+)
 from .hl_portfolio import (
     candles_to_tf, compute_signal_series, direction_allows, interval_for,
     maker_touch_price, mandate_risk_cfg, size_for_mandate, stop_frac_at,
@@ -94,6 +98,7 @@ _SH = {
     "hl_ctx": {"ts": 0.0, "rates": {}},
     "fund_fetch": {},
     "bn_cache": {},
+    "p90_fund_cache": {},
 }
 
 
@@ -254,7 +259,7 @@ def _manage_dir_row(conn, info, row, now_ms, mids, candle_cache, hl_rates):
     exit_info = None
 
     checked_min = int(ex.get("checked_min_ms") or ((int(row["open_ts_ms"]) // 60_000) + 1) * 60_000)
-    if sl is not None and tp is not None:
+    if sl is not None:
         ckey = (coin, checked_min)
         cs = candle_cache.get(ckey)
         if cs is None:
@@ -268,14 +273,14 @@ def _manage_dir_row(conn, info, row, now_ms, mids, candle_cache, hl_rates):
                 if lo <= sl:
                     exit_info = (sl * (1 - HL_SLIP_BPS / 10000.0), HL_TAKER_FEE, "stop_loss")
                     break
-                if hi >= tp:
+                if tp is not None and hi >= tp:
                     exit_info = (tp if maker_tp else tp * (1 - HL_SLIP_BPS / 10000.0), HL_MAKER_FEE if maker_tp else HL_TAKER_FEE, "take_profit")
                     break
             else:
                 if hi >= sl:
                     exit_info = (sl * (1 + HL_SLIP_BPS / 10000.0), HL_TAKER_FEE, "stop_loss")
                     break
-                if lo <= tp:
+                if tp is not None and lo <= tp:
                     exit_info = (tp if maker_tp else tp * (1 + HL_SLIP_BPS / 10000.0), HL_MAKER_FEE if maker_tp else HL_TAKER_FEE, "take_profit")
                     break
             max_done_t = int(c["t"])
@@ -286,12 +291,12 @@ def _manage_dir_row(conn, info, row, now_ms, mids, candle_cache, hl_rates):
             if side == "BUY":
                 if mark <= sl:
                     exit_info = (sl * (1 - HL_SLIP_BPS / 10000.0), HL_TAKER_FEE, "stop_loss")
-                elif mark >= tp:
+                elif tp is not None and mark >= tp:
                     exit_info = (tp, HL_MAKER_FEE if maker_tp else HL_TAKER_FEE, "take_profit")
             else:
                 if mark >= sl:
                     exit_info = (sl * (1 + HL_SLIP_BPS / 10000.0), HL_TAKER_FEE, "stop_loss")
-                elif mark <= tp:
+                elif tp is not None and mark <= tp:
                     exit_info = (tp, HL_MAKER_FEE if maker_tp else HL_TAKER_FEE, "take_profit")
 
     if not exit_info:
@@ -474,9 +479,78 @@ def _sleeve_coin_specs(hl_cfg, sl):
     return [(c, sl) for c in (sl.get("coins") or [])]
 
 
+def programmatic_shadow_sleeves(hl_cfg):
+    """Built-in shadow sleeves merged with config sleeves without editing config.json.
+
+    Note: funding_p90_short is SHADOW ONLY; it never places testnet orders and has no
+    testnet promotion path until it has run for 2 weeks and is explicitly enabled.
+    """
+    return [dict(FUNDING_P90_SLEEVE)]
+
+
+def all_shadow_sleeves(hl_cfg):
+    base = [dict(s) for s in (hl_cfg.get("shadow_sleeves") or [])]
+    seen = {s.get("id") for s in base if s.get("id")}
+    for ps in programmatic_shadow_sleeves(hl_cfg):
+        if ps.get("id") not in seen:
+            base.append(ps)
+            seen.add(ps["id"])
+    return base
+
+
+def _p90_hourly_map(info, coin, now_ms, conn=None):
+    ent = _SH["p90_fund_cache"].get(coin)
+    if ent and now_ms - ent["ts"] < 300_000 and now_ms >= ent["ts"]:
+        return ent["map"]
+    try:
+        mp = fetch_hourly_funding_map(info, coin, now_ms, lookback_days=31)
+        if mp:
+            _SH["p90_fund_cache"][coin] = {"ts": now_ms, "map": mp}
+            return mp
+    except Exception as e:
+        if conn is not None:
+            storage.log_signal(conn, "hl_shadow", coin, "HL_SH_P90_FUND_ERR", str(e)[:100], "")
+    return ent["map"] if ent else {}
+
+
+def _p90_decision_for_coin(info, coin, now_ms, pct=90.0, lookback_days=30, conn=None):
+    mp = _p90_hourly_map(info, coin, now_ms, conn=conn)
+    return funding_p90_decision(mp, pct=pct, lookback_days=lookback_days)
+
+
+def _maybe_funding_p90_exit(conn, info, row, now_ms, mids, pct=90.0, lookback_days=30):
+    ex = _extra(row)
+    if ex.get("funding_rule") != "p90_short" and row["sleeve"] != FUNDING_P90_SLEEVE_ID:
+        return False
+    dec = _p90_decision_for_coin(info, row["coin"], now_ms, pct=pct, lookback_days=lookback_days, conn=conn)
+    if not dec.get("ok") or not dec.get("exit_short"):
+        return False
+    ep, side = float(row["entry_price"]), row["side"]
+    sgn = 1 if side == "BUY" else -1
+    mark = float(mids.get(row["coin"]) or ep)
+    xp = mark * (1 - HL_SLIP_BPS / 10000.0) if side == "BUY" else mark * (1 + HL_SLIP_BPS / 10000.0)
+    pnl = _close_shadow_row(conn, row, now_ms, xp, None, float(row["size"]) * (xp - ep) * sgn,
+                            float(row["size"]) * xp * HL_TAKER_FEE, dec["exit_reason"])
+    cd_min = float(ex.get("cooldown_min", 60) or 60)
+    storage.kv_set(conn, f"hl_sh_cd_{row['sleeve']}_{row['pos_key']}", str(time.time() + cd_min * 60.0))
+    storage.log_signal(conn, "hl_shadow", row["coin"], "HL_SH_CLOSE",
+                       f"{dec['exit_reason']} [{row['sleeve']}]",
+                       f"8h={dec['current_8h']:.6f} med={dec['median']:.6f} pnl=${pnl:+.3f}")
+    conn.commit()
+    return True
+
+
+def _p90_sleeve_equity(conn, sl):
+    sid = sl["id"]
+    vcap = float(sl.get("virtual_capital_usd", 120.0))
+    cl = float(conn.execute("SELECT COALESCE(SUM(pnl),0) FROM hl_shadow_positions WHERE sleeve=? AND status='CLOSED'", (sid,)).fetchone()[0] or 0.0)
+    up = float(conn.execute("SELECT COALESCE(SUM(upnl),0) FROM hl_shadow_positions WHERE sleeve=? AND status='OPEN'", (sid,)).fetchone()[0] or 0.0)
+    return vcap + cl + up
+
+
 def shadow_tick(conn):
     hl_cfg = load_config().get("hyperliquid_testnet", {})
-    sleeves = hl_cfg.get("shadow_sleeves") or []
+    sleeves = all_shadow_sleeves(hl_cfg)
     if not sleeves:
         return ""
     ensure_shadow_tables(conn)
@@ -517,6 +591,11 @@ def shadow_tick(conn):
                         conn.commit()
                         continue
             if _manage_dir_row(conn, info, r, now_ms, mids, candle_cache, {}):
+                sl_def = next((x for x in sleeves if x["id"] == r["sleeve"]), None)
+                pct_v = float((sl_def or {}).get("pct", 90.0))
+                lb_v = int((sl_def or {}).get("lookback_days", 30))
+                if _maybe_funding_p90_exit(conn, info, r, now_ms, mids, pct=pct_v, lookback_days=lb_v):
+                    continue
                 still_open.append(r)
 
     pend_rows = conn.execute("SELECT * FROM hl_shadow_pending WHERE status='PENDING'").fetchall()
@@ -537,6 +616,59 @@ def shadow_tick(conn):
     for sl in sleeves:
         sid = sl["id"]
         max_pos = int(sl.get("max_positions", 3) or 3)
+        if sl.get("kind") == "funding_p90_short":
+            if sleeve_open_cnt.get(sid, 0) >= max_pos:
+                continue
+            for coin in (sl.get("coins") or list(FUNDING_P90_COINS)):
+                if coin not in FUNDING_P90_COINS:
+                    continue  # hard universe guard: BTC, ETH, SOL only
+                if sleeve_open_cnt.get(sid, 0) >= max_pos:
+                    break
+                if (sid, coin) in open_keys or (sid, coin) in pend_keys:
+                    continue
+                if time.time() < float(storage.kv_get(conn, f"hl_sh_cd_{sid}_{coin}", "0") or 0):
+                    continue
+                dec = _p90_decision_for_coin(info, coin, now_ms, pct=float(sl.get("pct", 90.0)), lookback_days=int(sl.get("lookback_days", 30)), conn=conn)
+                storage.kv_set(conn, f"hl_sh_p90_last_{sid}_{coin}", json.dumps({k: dec.get(k) for k in ("current_8h", "p90", "median", "enter_short")}))
+                if not dec.get("ok") or not dec.get("enter_short"):
+                    continue
+                try:
+                    bid = float(_hl_touch(info, coin, "SELL")[0] or 0.0)
+                    if bid <= 0:
+                        continue
+                    ref_px = bid * (1.0 - HL_SLIP_BPS / 10000.0)
+                    lev_cap = min(3.0, float(sl.get("max_leverage", 3.0) or 3.0))
+                    stop_bps = float((sl.get("stop") or {}).get("bps", 250.0))
+                    stop_frac = max(min(stop_bps / 10000.0, 0.4 / max(lev_cap, 1.0)), 0.00305)
+                    eq_sleeve = _p90_sleeve_equity(conn, sl)
+                    sizing = funding_p90_sizing(eq_sleeve, ref_px, stop_frac,
+                                                risk_frac=float(sl.get("risk_frac_equity", 0.0025)),
+                                                leverage=float(sl.get("leverage", 3.0)), max_leverage=lev_cap)
+                    if not sizing["ok"]:
+                        continue
+                    sdec = sz_map.get(coin, 2)
+                    size = float(format_size(sizing["size"], sdec))
+                    notional = round(size * ref_px, 6)
+                    lev = sizing["leverage"]
+                    margin = round(notional / lev, 6)
+                    risk_actual = round(size * ref_px * stop_frac, 6)
+                    if size <= 0 or notional < 10.0:
+                        continue
+                    sl_px = float(format_price(ref_px * (1.0 + stop_frac), sdec))
+                    ex_extra = {
+                        "funding_rule": "p90_short", "cooldown_min": sl.get("cooldown_min", 60),
+                        "p90_entry_8h": dec["current_8h"], "p90_threshold": dec["p90"], "p90_median": dec["median"],
+                    }
+                    _insert_dir_position(conn, sid, coin, coin, "SELL", size, ref_px, sl_px, None, lev, margin, risk_actual,
+                                         sl.get("label", sid), False, False, now_ms, extra_cfg=ex_extra)
+                    open_keys.add((sid, coin))
+                    sleeve_open_cnt[sid] = sleeve_open_cnt.get(sid, 0) + 1
+                    storage.log_signal(conn, "hl_shadow", coin, "HL_SH_OPEN", f"p90_short SELL [{sid}]",
+                                       f"entry={ref_px:.4f} sl={sl_px} risk=${risk_actual:.3f} 8h={dec['current_8h']:.6f} > p90={dec['p90']:.6f} lev={lev:g}x")
+                except Exception as e:
+                    storage.log_signal(conn, "hl_shadow", coin, "HL_SH_P90_ERR", str(e)[:100], "")
+            continue
+
         if sl.get("kind") == "funding_carry":
             try:
                 best_apr = -1.0
@@ -713,7 +845,7 @@ def shadow_tick(conn):
 
 def build_shadow_summary(conn):
     cfg = load_config().get("hyperliquid_testnet", {})
-    sleeves = cfg.get("shadow_sleeves") or []
+    sleeves = all_shadow_sleeves(cfg)
     ensure_shadow_tables(conn)
     now_s = time.time()
     out_sleeves = []

@@ -3552,7 +3552,7 @@ struct AutoTraderWidgetView: View {
             if let pos = sl.positions, !pos.isEmpty {
                 ForEach(pos) { p in hlShadowPosRow(p) }
             } else if (sl.open_count ?? 0) == 0 {
-                Text(style == "CARRY" ? "Waiting for cross-venue funding dislocation ≥ threshold." : "Scanning closed mainnet bars for next signal...")
+                Text(sl.id == "funding_p90_short" ? "Shorts BTC/ETH/SOL when 8h funding > 30d P90; exits < median or < 0 (SL kept)." : (style == "CARRY" ? "Waiting for cross-venue funding dislocation ≥ threshold." : "Scanning closed mainnet bars for next signal..."))
                     .font(.system(size: 9, weight: .medium))
                     .foregroundStyle(Palette.textTertiary)
             }
