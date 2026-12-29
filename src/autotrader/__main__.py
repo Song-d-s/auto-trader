@@ -119,6 +119,9 @@ def main(argv=None):
     p_au = sub.add_parser("pm-automation")
     p_au.add_argument("action", choices=["status", "start", "stop", "install"])
     sub.add_parser("hl-status-json")
+    p_ps = sub.add_parser("perp-scorecard")
+    p_ps.add_argument("--offline", action="store_true")
+    p_ps.add_argument("--print-json", action="store_true")
     sub.add_parser("key-status")
     p_ks = sub.add_parser("key-set")
     p_ks.add_argument("key")
@@ -280,6 +283,20 @@ def main(argv=None):
         import json
         from .hl_status import build_hl_snapshot
         print(json.dumps(build_hl_snapshot(refresh=True), ensure_ascii=False))
+        return 0
+    if args.cmd == "perp-scorecard":
+        import json
+        from .perp_scorecard import build_scorecard, write_scorecard_reports
+        rep = build_scorecard(offline=args.offline)
+        jp, mp = write_scorecard_reports(rep)
+        if args.print_json:
+            print(json.dumps(rep, ensure_ascii=False))
+        else:
+            print(f"Wrote {jp} and {mp}")
+            for s in rep["sleeves"]:
+                exp = f"{s['expectancy_usd']:+.3f}" if s["expectancy_usd"] is not None else "n/a"
+                raw = f" raw={s['raw_testnet_net_pnl']:+.3f}" if "raw_testnet_net_pnl" in s else ""
+                print(f"  [{s['group']}] {s['label']}: N={s['trade_count']} net=${s['net_pnl']:+.2f}{raw} exp={exp}$/tr ({s['flag']})")
         return 0
     if args.cmd == "hl-widget-action":
         import json

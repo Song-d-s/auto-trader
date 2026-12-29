@@ -315,6 +315,8 @@ struct HlShadowSleeve: Codable, Identifiable {
     let best_spread_apr: Double?
     let min_apr_pct: Double?
     let positions: [HlShadowPos]?
+    let net_expectancy: Double?
+    let net_expectancy_r: Double?
 }
 
 struct HlShadowSnapshot: Codable {
@@ -345,6 +347,8 @@ struct HlWatch: Codable, Identifiable {
     let mandate_desc: String?
     let entry_mode: String?
     let mandate_lev: Double?
+    let net_expectancy: Double?
+    let net_expectancy_r: Double?
 }
 
 struct HlClosed: Codable, Identifiable {
@@ -387,6 +391,27 @@ struct HlSnapshot: Codable {
     let error_note: String?
     let action_warning: String?
     let shadow: HlShadowSnapshot?
+    let scorecard: HlScorecardSummary?
+}
+
+struct HlScorecardRow: Codable, Identifiable {
+    let id: String
+    let label: String?
+    let group: String?
+    let coin: String?
+    let sleeve_id: String?
+    let net_expectancy_usd: Double?
+    let net_expectancy_r: Double?
+    let net_pnl: Double?
+    let raw_testnet_net_pnl: Double?
+    let trade_count: Int?
+    let flag: String?
+}
+
+struct HlScorecardSummary: Codable {
+    let date: String?
+    let generated_at: String?
+    let sleeves: [HlScorecardRow]?
 }
 
 // MARK: - Backend runner
@@ -3146,10 +3171,64 @@ struct AutoTraderWidgetView: View {
                     .padding(.top, 4)
                     ForEach(Array(closed.prefix(6))) { c in hlClosedRow(c) }
                 }
+
+                if let rows = vm.hl?.scorecard?.sleeves, !rows.isEmpty {
+                    HStack {
+                        MicroLabel("NET EXPECTANCY · AFTER COSTS", color: Palette.textSecondary)
+                        Spacer()
+                        Text("$/trade")
+                            .font(.system(size: 9, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Palette.textTertiary)
+                    }
+                    .padding(.top, 4)
+                    VStack(spacing: 4) {
+                        ForEach(rows) { r in hlScorecardExpRow(r) }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 8)
+                    .bentoSurface(radius: 11, hoverable: false, tint: theme.accent)
+                }
             }
             .frame(maxWidth: .infinity)
         }
         .frame(maxHeight: .infinity, alignment: .top)
+    }
+
+    private func hlScorecardExpRow(_ r: HlScorecardRow) -> some View {
+        let exp = r.net_expectancy_usd
+        let insufficient = (r.flag ?? "insufficient sample") != "ok"
+        let col: Color = exp == nil ? Palette.textTertiary : (exp! >= 0 ? theme.accent : Palette.danger)
+        let tag: String = {
+            switch r.group {
+            case "hl_testnet_mandate": return "testnet"
+            case "shadow": return "shadow"
+            default: return "paper"
+            }
+        }()
+        return HStack(spacing: 6) {
+            Text(tag)
+                .font(.system(size: 7.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(Palette.textTertiary)
+                .frame(width: 38, alignment: .leading)
+            Text(r.label ?? r.id)
+                .font(.system(size: 9, weight: .medium))
+                .foregroundStyle(Palette.textPrimary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Text("n=\(r.trade_count ?? 0)")
+                .font(.system(size: 8, weight: .medium, design: .monospaced))
+                .foregroundStyle(Palette.textTertiary)
+            if insufficient {
+                Text("insuff.")
+                    .font(.system(size: 8, weight: .medium))
+                    .foregroundStyle(Palette.warn.opacity(0.85))
+            }
+            Text(exp != nil ? String(format: "%+.3f", exp!) : "—")
+                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                .foregroundStyle(col)
+                .frame(minWidth: 52, alignment: .trailing)
+        }
+        .help(r.group == "hl_testnet_mandate" ? "Mainnet-restated net expectancy per closed trade after taker/maker fees, 1.5 bps taker slip and real funding" : "Net expectancy per closed trade after simulated fees and funding")
     }
 
     private func hlPositionCard(_ p: HlPosition) -> some View {
@@ -3376,6 +3455,15 @@ struct AutoTraderWidgetView: View {
                     .font(.system(size: 8, weight: .bold))
                     .foregroundStyle(theme.accent.opacity(0.8))
             }
+            HStack(spacing: 4) {
+                Text("Net exp")
+                    .font(.system(size: 8, weight: .medium))
+                    .foregroundStyle(Palette.textTertiary)
+                Spacer()
+                Text(w.net_expectancy != nil ? String(format: "%+.3f", w.net_expectancy!) : "—")
+                    .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle((w.net_expectancy ?? 0) >= 0 ? theme.accent : Palette.danger)
+            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 4.5)
@@ -3450,6 +3538,11 @@ struct AutoTraderWidgetView: View {
                 Text("\(sl.open_count ?? 0) open · \(sl.pending_count ?? 0) pend · \(sl.closed_count ?? 0) closed")
                     .font(.system(size: 8.5, weight: .medium))
                     .foregroundStyle(Palette.textTertiary)
+            }
+            if sl.net_expectancy != nil {
+                Text(String(format: "Net exp/trade %+.4f$ (N=%d, after costs)", sl.net_expectancy ?? 0, sl.closed_count ?? 0))
+                    .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle((sl.net_expectancy ?? 0) >= 0 ? theme.accent : Palette.danger)
             }
             if let best = sl.best_spread_apr {
                 Text(String(format: "Best funding spread now %.1f%% APR · enters ≥ %.0f%% APR", best, sl.min_apr_pct ?? 50))

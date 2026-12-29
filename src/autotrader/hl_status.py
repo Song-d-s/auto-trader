@@ -276,6 +276,33 @@ def _cached_closes(info, watch_coins, refresh=True, ttl_sec=30.0):
     return closes_map
 
 
+def _load_latest_scorecard_summary():
+    try:
+        from .perp_scorecard import REPORTS_DIR
+        files = sorted(REPORTS_DIR.glob("scorecard_*.json"), reverse=True)
+        if not files:
+            return None
+        rep = json.loads(files[0].read_text(encoding="utf-8"))
+        rows = []
+        for s in rep.get("sleeves") or []:
+            rows.append({
+                "id": s.get("id"),
+                "label": s.get("label"),
+                "group": s.get("group"),
+                "coin": s.get("coin"),
+                "sleeve_id": s.get("sleeve_id"),
+                "net_expectancy_usd": s.get("expectancy_usd"),
+                "net_expectancy_r": s.get("expectancy_r"),
+                "net_pnl": s.get("net_pnl"),
+                "raw_testnet_net_pnl": s.get("raw_testnet_net_pnl"),
+                "trade_count": s.get("trade_count"),
+                "flag": s.get("flag"),
+            })
+        return {"date": rep.get("date"), "generated_at": rep.get("generated_at"), "sleeves": rows}
+    except Exception:
+        return None
+
+
 def build_hl_snapshot(refresh=True):
     cfg = load_config().get("hyperliquid_testnet", {})
     aex, info, master = get_testnet_clients()
@@ -515,6 +542,8 @@ def build_hl_snapshot(refresh=True):
                 "mandate_desc": m_desc,
                 "entry_mode": m_info.get("entry_mode", "maker"),
                 "mandate_lev": float(m_info.get("leverage", 5)),
+                "net_expectancy": None,
+                "net_expectancy_r": None,
             })
 
         feed = [_feed_row(r) for r in feed_rows]
@@ -576,6 +605,22 @@ def build_hl_snapshot(refresh=True):
             payload["shadow"] = build_shadow_summary(conn)
         except Exception as e:
             payload["shadow"] = {"error": str(e)[:120], "sleeves": [], "realized_pnl": 0.0, "upnl_total": 0.0, "open_count": 0, "pending_count": 0, "closed_count": 0, "note": "", "updated_at": utc_iso()}
+        sc = _load_latest_scorecard_summary()
+        payload["scorecard"] = sc
+        if sc:
+            tn_by_label = {r["label"]: r for r in sc["sleeves"] if r.get("group") == "hl_testnet_mandate"}
+            tn_by_coin = {r["coin"]: r for r in sc["sleeves"] if r.get("group") == "hl_testnet_mandate" and r.get("coin")}
+            for w in payload.get("watch") or []:
+                r = tn_by_label.get(w.get("strategy")) or tn_by_coin.get(w.get("coin"))
+                if r:
+                    w["net_expectancy"] = r.get("net_expectancy_usd")
+                    w["net_expectancy_r"] = r.get("net_expectancy_r")
+            sh_by_id = {r["sleeve_id"]: r for r in sc["sleeves"] if r.get("group") == "shadow" and r.get("sleeve_id")}
+            for sl in (payload.get("shadow") or {}).get("sleeves") or []:
+                r = sh_by_id.get(sl.get("id"))
+                if r:
+                    sl["net_expectancy"] = r.get("net_expectancy_usd")
+                    sl["net_expectancy_r"] = r.get("net_expectancy_r")
         storage.kv_set(conn, "hl_widget_cache_json", json.dumps(payload))
         return payload
     finally:
