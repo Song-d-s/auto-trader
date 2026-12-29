@@ -1,0 +1,40 @@
+name: Update Contributors
+
+on:
+  schedule:
+    - cron: "23 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Generate CONTRIBUTORS.md and README table
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python scripts/update_contributors.py --repo "$GITHUB_REPOSITORY"
+
+      - name: Commit updated ranking if changed
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if git diff --quiet -- CONTRIBUTORS.md README.md; then
+            echo "No contributor changes to commit."
+            exit 0
+          fi
+          git add CONTRIBUTORS.md README.md
+          git commit -m "chore: update contributor ranking [skip ci]"
+          git push origin main
